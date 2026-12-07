@@ -2,9 +2,11 @@
 
 Day-to-day jobs, materials, and invoices for Steady Drywall LLC, a small drywall crew near Missoula. Max checks it from his phone. The same admin password protects the board, the inbox, logistics, messages, and invoices. The password check is unchanged.
 
-Workers can still report a finished job with three fields: address, description, and tech name. That becomes an invoice (`INV-0001`, `INV-0002`, …). Max can set the amount, mark it Sent or Paid, open a prefilled email, print it, download a PDF, or export CSV.
+Workers can still report a finished job with three fields: address, description, and tech name. That becomes an invoice (`INV-0001`, `INV-0002`, …). Max can set the amount, mark it Sent or Paid, open a prefilled email, print it, download a PDF, or export CSV. Existing invoices, including `INV-0001`, are left as they are.
 
-Texts, inbound email, a JSON post, or a pasted note still open an invoice when a street address is known. The technician on that invoice stays `Inbound`. The same message is logged in the inbox for review, and it is attached to the board job already at that street. A new lead is opened only when the street is new. Crew is never assigned automatically. Pay is a price for the job. The board stores calendar dates and a dollar amount. It does not store hours.
+Texts, inbound email, a JSON post, or a pasted note still open an invoice when a street address is known. The technician on that invoice stays `Inbound`. The same message is logged in the inbox for review, and it is attached to the board job already at that street. A new lead is opened only when the street is new. Crew is never assigned automatically.
+
+Steady Drywall LLC is a 50/50 partnership. The crew is paid a price for each job, not by the hour. A job can store a rough hours count. There is no clock-in, clock-out, or start and end time. Customer labor on an invoice is either that flat job price (the usual way) or, if you choose it, hours times a rate. Crew pay is a separate owed and paid amount for each person on that job.
 
 This copy is prepared for hosting on [Render](https://render.com) with a Postgres database. Without `DATABASE_URL` it uses SQLite. New tables are added with `CREATE TABLE IF NOT EXISTS`, and `job_id` is added to existing invoice and message rows only when that column is missing. Existing invoice rows are left in place.
 
@@ -73,6 +75,11 @@ If this app will hold real invoices past a trial month, upgrade the database to 
 Production host: `https://job-invoices-7p8s.onrender.com`
 
 - Home (counts, this week, deliveries, unpaid, unreviewed): `/admin/home`
+- Schedule (Monday–Sunday): `/admin/schedule`
+- Crew (name, phone, jobs, pay owed and paid): `/admin/crew`
+- Intake review (unreviewed requests): `/admin/intake`
+- Assistant (read-only; needs an API key): `/admin/assistant`
+- Full data backup: `/admin/backup.json`
 - Inbox: `/admin/activity`
 - Job board: `/admin/jobs`
 - One job: `/admin/jobs/<id>`
@@ -98,7 +105,7 @@ Production host: `https://job-invoices-7p8s.onrender.com`
 
 Every accepted message is stored: source, sender, raw text, parsed fields, received time, and either the job it opened or why it did not. The same sender is remembered as a contact. A later text from that number or email fills in a missing address, name, phone, or email. If a follow-up is only the street address, it is attached to the open requests from that sender and one job is created.
 
-Jobs opened this way use the existing invoice record. The technician field is `Inbound`. The description includes the client, phone, email, and requested date/time when those were found. No hours field is added. The message is also written to the inbox, and the invoice is linked to the board job at that street. A new lead is created only when no job is at that street yet, with the crew left blank.
+Jobs opened this way use the existing invoice record. The technician field is `Inbound`. The description includes the client, phone, email, and requested date/time when those were found. The message is also written to the inbox, and the invoice is linked to the board job at that street. A new lead is created only when no job is at that street yet, with the crew left blank. Hours are not filled in from the message.
 
 Parsing is rule-based (US phone numbers, street addresses, and dates). Set `OPENAI_API_KEY` if you want a model to take a pass; a failed or empty model response still uses the rules.
 
@@ -169,10 +176,10 @@ Open **Jobs**. Each card is one job:
 | Customer / GC | Free text. The form suggests Five Valleys, Bushco Construction, MJL, IJD, and All Tucker Drywall, plus any customer already saved. |
 | Job name | Short name, such as "Lolo hang". |
 | Street and town | Town is separate so a Missoula job is not mixed up with one in Lolo. |
-| Status | Lead, Scheduled, Hang, Tape/Finish, Punch, Done, Invoiced, Paid. Any status can be set from the card. The list is a pipeline, not a lock. |
+| Status | Estimate, Scheduled, In progress, Done, Invoiced, Paid. Older jobs can still be Lead, Hang, Tape/Finish, or Punch. Any status can be set from the card. |
 | Crew | Free text, such as "Jordan, Sam". A crew list on the job page only remembers names. Nothing picks a crew. |
 | Start and target finish | Calendar dates. |
-| Price | Dollar amount for the whole job. |
+| Labor price | Flat price for the job. Hours × rate is optional and only changes the customer invoice. |
 | Notes | Whatever Max wants on the card. |
 
 Filter with the status chips, the customer menu, and **This week**. This week is Monday through Sunday in America/Denver. A job is included when its start, its target finish, or the span between them overlaps that week.
@@ -207,19 +214,48 @@ The same `external_id` posted twice returns the original row and does not open a
 
 New tables are created on boot. `invoices.job_id` and `messages.job_id` are added when missing. Invoice numbers, amounts, and statuses already in the database stay as they are.
 
-**jobs** — `customer`, `job_name`, `street_address`, `town`, `status`, `crew`, `start_date`, `target_finish`, `amount`, `notes`, `created_at`, `updated_at`.
+**jobs** — `customer`, `customer_phone`, `job_name`, `street_address`, `town`, `status`, `crew`, `start_date`, `target_finish`, `appointment_time`, `amount` (flat labor price), `hours` (optional rough count), `labor_rate`, `labor_mode` (`flat` or `hourly`), `tax_percent`, `notes`, `created_at`, `updated_at`.
+
+Statuses are Estimate, Scheduled, In progress, Done, Invoiced, and Paid. Older values (Lead, Hang, Tape/Finish, Punch) still load and save.
+
+**job_materials** — invoice lines for a job: `description`, `qty`, `unit`, `unit_cost`, `line_total`.
+
+**job_assignments** — which crew member worked a job, plus `pay_owed` and `pay_paid` for that job.
+
+**invoice_lines** — a copy of the materials, labor, and tax on an invoice at the moment it was generated. Older invoices have no lines and stay as they were.
+
+**crew_members** — `name` and `phone`.
 
 **material_orders** — `job_id`, `item`, `qty`, `supplier`, `order_date`, `delivery_date`, `status` (`ordered`, `delivered`, `stocked`), `notes`.
 
 **job_needs** — equipment or dumpster rows: `kind`, `description`, `needed_date`, `status` (`needed`, `scheduled`, `on_site`, `done`), `notes`.
 
-**crew_members** — names Max keeps on a list. A job's crew is still the text field on that job.
-
 **activity** — `source`, `sender`, `summary`, `body`, `address`, `reviewed` (0 or 1), `job_id`, `message_id`, `external_id`, `received_at`, `reviewed_at`.
 
 **invoices.job_id** and **messages.job_id** point at a board job. An invoice can stay unlinked. Inbound messages that create an invoice set both links. A later message at the same street reuses the board job and still creates its own invoice. The invoice technician stays `Inbound`.
 
-Dates are `YYYY-MM-DD`. Amounts are decimal strings such as `4200.00`. There are no hour, clock, or hourly-rate columns. A request that includes `hours` or `time_in` is rejected.
+Dates are `YYYY-MM-DD`. Amounts are decimal strings such as `4200.00`. `hours` is an optional rough count. `appointment_time` is a schedule time of day (`HH:MM`), not a clock-in. A request that includes `time_in`, `time_out`, `clock_in`, `clock_out`, `start_time`, or `end_time` is rejected.
+
+Sundays get a warning. The job still saves. Saturdays are allowed. An appointment from 11:00 up to 12:00 gets a warning too.
+
+## Backup before December 10, 2026
+
+The Render free Postgres database expires on December 10, 2026. After that there is a short grace period, then the database and its data can be deleted. Download **Backup all data** (`/admin/backup.json`) and keep the file somewhere safe. Upgrade the database to a paid plan in the Render dashboard before December 10. This app does not change billing, plans, or environment variables.
+
+The JSON file is every table: invoices (including `INV-0001`), jobs, materials, crew pay, messages, and the inbox. It does not contain the admin password or API keys.
+
+## Assistant
+
+Open **Assistant** and ask in plain words, for example "what's scheduled next week", "what's owed on Cherry St", or "what materials do I need Monday". The answer is built from the live database. The assistant cannot create, edit, or delete records.
+
+It stays quiet until a key is set on the server (not in git):
+
+| Variable | Purpose |
+| --- | --- |
+| `OPENAI_API_KEY` | Used first. This is the same key intake parsing already reads. Optional `OPENAI_MODEL` (default `gpt-4o-mini`) and `OPENAI_BASE_URL`. |
+| `XAI_API_KEY` | Used only when `OPENAI_API_KEY` is empty. Optional `XAI_MODEL` (default `grok-3`) and `XAI_BASE_URL` (default `https://api.x.ai/v1`). |
+
+Leave both unset and the Assistant page says AI isn't configured yet. Jobs, invoices, and the rest of the app keep working. Do not commit a key. Set it in the Render dashboard. This repo does not add or change that setting for you.
 
 ## JSON API
 

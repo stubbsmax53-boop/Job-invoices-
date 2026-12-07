@@ -6,10 +6,12 @@
   <div class="page-head">
     <div>
       <h1>Home</h1>
-      <p class="lede">Steady Drywall jobs, deliveries, and anything waiting for a look.</p>
+      <p class="lede">Steady Drywall LLC, a 50/50 partnership. Crew is paid a price for each job.</p>
     </div>
     <a class="button-link" href="{{ url_for('job_new') }}">New job</a>
   </div>
+
+  <p class="backup-note">The free Render database expires on December 10, 2026. <a href="{{ url_for('backup_json') }}">Download a backup</a> and upgrade the database before then. This app does not change billing.</p>
 
   <a class="inbox-banner" href="{{ url_for('activity_page') }}">
     <strong>{{ unreviewed }}</strong>

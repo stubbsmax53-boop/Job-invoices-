@@ -5,9 +5,13 @@
   <div class="page-head">
     <div>
       <h1>Invoices</h1>
-      <p class="lede">Newest first. Open an invoice to set the amount, mark it sent or paid, or email it. Jobs opened from texts and email are included.</p>
+      <p class="lede">Newest first. Generate an invoice from a job, or open one here to print it, mark it sent or paid, or email it. INV-0001 and the other saved invoices stay in this list.</p>
+      <p class="backup-note">Free Render Postgres expires December 10, 2026. <a href="{{ url_for('backup_json') }}">Download a full backup</a> before then.</p>
     </div>
-    <a class="button-link" href="{{ url_for('export_csv') }}">Export CSV</a>
+    <div class="toolbar-actions">
+      <a class="button-link" href="{{ url_for('export_csv') }}">Export CSV</a>
+      <a class="button-link secondary" href="{{ url_for('backup_json') }}">Backup all data</a>
+    </div>
   </div>
 
   {% if invoices %}

@@ -83,6 +83,34 @@
     <p>{{ invoice.tech_name }}</p>
   </section>
 
+  {% if lines %}
+  <section>
+    <h2>Materials and labor</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Description</th>
+            <th>Qty</th>
+            <th>Unit</th>
+            <th>Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for line in lines %}
+          <tr>
+            <td>{{ line.description }}</td>
+            <td>{{ format_qty(line.qty) }}</td>
+            <td>{{ line.unit or "—" }}</td>
+            <td>{{ format_money(line.line_total) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+
   <section class="amount-block">
     <h2>Amount due</h2>
     <p class="amount">{{ format_money(invoice.amount) }}</p>

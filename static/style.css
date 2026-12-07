@@ -120,6 +120,7 @@ button:hover, .button-link:hover { filter: brightness(1.05); }
 }
 .flash-ok { background: #dcfce7; color: var(--ok); }
 .flash-error { background: #fee2e2; color: var(--danger); }
+.flash-warn { background: #fef3c7; color: #92400e; }
 
 .page-head {
   display: flex;
@@ -442,6 +443,8 @@ select {
   border: 0;
 }
 
+.status-estimate { background: #e7e5e4; color: #44403c; }
+.status-in_progress { background: #ccfbf1; color: #0f766e; }
 .status-lead { background: #e7e5e4; color: #44403c; }
 .status-scheduled { background: #dbeafe; color: #1d4ed8; }
 .status-hang { background: #ccfbf1; color: #0f766e; }
@@ -467,7 +470,77 @@ select {
 .message-list + form,
 .plain-list + form { margin-top: 1.25rem; }
 
+.bottom-nav { display: none; }
+
+.backup-note {
+  background: #fef3c7;
+  color: #92400e;
+  border-radius: 8px;
+  padding: 0.75rem 0.9rem;
+  margin: 0 0 1rem;
+}
+.backup-note a { color: #92400e; font-weight: 700; }
+
+.material-row {
+  display: grid;
+  grid-template-columns: 1.4fr 0.6fr 0.7fr 0.8fr auto;
+  gap: 0.45rem;
+  align-items: end;
+  margin: 0.75rem 0;
+}
+.material-row label { margin: 0; font-size: 0.78rem; }
+.line-total { margin: 0; font-weight: 700; min-width: 4.5rem; text-align: right; }
+
+.totals {
+  background: #fafaf9;
+  border-radius: 8px;
+  padding: 0.75rem 0.9rem;
+  margin: 0.5rem 0 1rem;
+}
+.totals p { display: flex; justify-content: space-between; margin: 0.2rem 0; }
+.totals .grand { font-size: 1.15rem; margin-top: 0.45rem; }
+
+fieldset.choice {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 0.75rem 0 0;
+  padding: 0.35rem 0.8rem 0.7rem;
+}
+fieldset.choice legend { font-weight: 700; padding: 0 0.3rem; }
+.message-card.sunday { border-color: #f59e0b; }
+
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em; }
+
 @media (max-width: 640px) {
+  .top-nav {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    -webkit-overflow-scrolling: touch;
+  }
+  .top-nav a { white-space: nowrap; }
+  .bottom-nav {
+    display: flex;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 20;
+    background: var(--paper);
+    border-top: 1px solid var(--line);
+    justify-content: space-around;
+    padding: 0.35rem 0.25rem calc(0.35rem + env(safe-area-inset-bottom));
+  }
+  .bottom-nav a {
+    color: var(--ink);
+    text-decoration: none;
+    font-size: 0.78rem;
+    font-weight: 700;
+    padding: 0.45rem 0.2rem;
+  }
+  body { padding-bottom: 4.2rem; }
+  .material-row { grid-template-columns: 1fr 1fr; }
+  .line-total { text-align: left; }
   .inline-form,
   .amount-row {
     flex-direction: column;

@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}Crew — {{ business_name }}{% endblock %}
+{% block main_class %}wide{% endblock %}
+{% block content %}
+<section class="admin">
+  <div class="page-head">
+    <div>
+      <h1>Crew</h1>
+      <p class="lede">Steady Drywall LLC is a 50/50 partnership. The crew is paid a price for each job, not by the hour.</p>
+    </div>
+  </div>
+
+  <form method="post" action="{{ url_for('crew_add') }}" class="card stack-form">
+    <input type="hidden" name="next" value="{{ url_for('crew_page') }}">
+    <h2>Add a person</h2>
+    <label for="name">Name</label>
+    <input id="name" name="name" type="text" required maxlength="80" placeholder="Jordan">
+    <label for="phone">Phone</label>
+    <input id="phone" name="phone" type="tel" inputmode="tel" maxlength="40" placeholder="(406) 555-0100">
+    <button type="submit">Add to the crew</button>
+  </form>
+
+  {% if people %}
+  <div class="message-list">
+    {% for person in people %}
+    <article class="message-card">
+      <form method="post" action="{{ url_for('crew_update', member_id=person.id) }}" class="stack-form">
+        <label for="name-{{ person.id }}">Name</label>
+        <input id="name-{{ person.id }}" name="name" type="text" required maxlength="80" value="{{ person.name }}">
+        <label for="phone-{{ person.id }}">Phone</label>
+        <input id="phone-{{ person.id }}" name="phone" type="tel" inputmode="tel" maxlength="40" value="{{ format_phone(person.phone) if person.phone else '' }}">
+        <button type="submit">Save</button>
+      </form>
+      <p class="hint">
+        Owed {{ format_money(person.pay_owed) }}
+        · Paid {{ format_money(person.pay_paid) }}
+        · Still owed {{ format_money(person.balance) }}
+      </p>
+      {% if person.jobs %}
+      <ul class="plain-list">
+        {% for job in person.jobs %}
+        <li>
+          <a href="{{ url_for('job_detail', job_id=job.job_id) }}">{{ job.job_customer }} — {{ job.job_name }}</a>
+          · owed {{ format_money(job.pay_owed) }}
+          · paid {{ format_money(job.pay_paid) }}
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="empty">Not on a job yet.</p>
+      {% endif %}
+      <form method="post" action="{{ url_for('crew_delete', member_id=person.id) }}">
+        <input type="hidden" name="next" value="{{ url_for('crew_page') }}">
+        <button type="submit" class="secondary">Remove from the crew list</button>
+      </form>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="empty">The crew list is empty.</p>
+  {% endif %}
+</section>
+{% endblock %}

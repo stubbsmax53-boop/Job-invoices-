@@ -6,7 +6,7 @@
   <div class="page-head">
     <div>
       <h1>Inbox</h1>
-      <p class="lede">Texts, email, job reports, and notes from the assistant. New items stay unreviewed until you tick them. Nothing here is sent out.</p>
+      <p class="lede">The owner inbox. Notes stay tied to a job and, when you pick someone, to a crew member. Nothing here is sent out.</p>
       <p class="lede"><strong>{{ unreviewed }}</strong> unreviewed.</p>
     </div>
     {% if unreviewed %}
@@ -15,6 +15,31 @@
     </form>
     {% endif %}
   </div>
+
+  <details class="card paste-form">
+    <summary>Add a note</summary>
+    <form method="post" action="{{ url_for('activity_page') }}">
+      <label for="summary">Note</label>
+      <input id="summary" name="summary" type="text" required maxlength="500" placeholder="GC moved Cherry St to Thursday">
+      <label for="body">Details</label>
+      <textarea id="body" name="body" rows="3" placeholder="Optional"></textarea>
+      <label for="note_job">Job</label>
+      <select id="note_job" name="job_id">
+        <option value="">Not tied to a job</option>
+        {% for job in board_jobs %}
+        <option value="{{ job.id }}">{{ job.customer }} — {{ job.job_name }}</option>
+        {% endfor %}
+      </select>
+      <label for="note_crew">Crew member</label>
+      <select id="note_crew" name="crew_member_id">
+        <option value="">Not tied to a person</option>
+        {% for person in roster %}
+        <option value="{{ person.id }}">{{ person.name }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit">Save note</button>
+    </form>
+  </details>
 
   <nav class="filters" aria-label="Filter inbox">
     <a href="{{ url_for('activity_page', show='unreviewed') }}" {% if show == 'unreviewed' %}class="active"{% endif %}>Unreviewed</a>
@@ -36,6 +61,7 @@
       </header>
       <p class="sender">{{ item.summary }}</p>
       {% if item.address %}<p class="hint">{{ item.address }}</p>{% endif %}
+      {% if item.crew_name %}<p class="hint">Crew: {{ item.crew_name }}{% if item.crew_phone %} · {{ format_phone(item.crew_phone) }}{% endif %}</p>{% endif %}
       {% if item.body %}<p class="raw-text clamp">{{ item.body }}</p>{% endif %}
       <div class="card-actions">
         {% if item.job_id %}

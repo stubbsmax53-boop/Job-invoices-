@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}Intake — {{ business_name }}{% endblock %}
+{% block main_class %}wide{% endblock %}
+{% block content %}
+<section class="admin">
+  <div class="page-head">
+    <div>
+      <h1>Intake</h1>
+      <p class="lede">New texts, email, and pasted notes land here unreviewed. Turn one into a job, or link it to the job already at that street.</p>
+      <p class="lede"><strong>{{ unreviewed }}</strong> unreviewed in the inbox.</p>
+    </div>
+  </div>
+
+  <details class="card paste-form">
+    <summary>Paste a request</summary>
+    <form method="post" action="{{ url_for('intake_queue') }}">
+      <label for="sender">From</label>
+      <input id="sender" name="sender" type="text" placeholder="Name, phone, or email">
+      <label for="subject">Subject</label>
+      <input id="subject" name="subject" type="text" placeholder="Optional">
+      <label for="text">Message</label>
+      <textarea id="text" name="text" rows="5" required placeholder="Need an estimate at 10 Oak St, Missoula MT."></textarea>
+      <button type="submit">Save for review</button>
+    </form>
+    <p class="hint"><a href="{{ url_for('intake') }}">Tech job report</a> is still open without a password.</p>
+  </details>
+
+  {% if cards %}
+  <div class="message-list">
+    {% for card in cards %}
+    {% set item = card.row %}
+    <article class="message-card">
+      <header>
+        <span class="msg-status msg-needs_review">Unreviewed</span>
+        <span>{{ activity_source_label(item.source) }}</span>
+        {% if item.sender %}<span>{{ item.sender }}</span>{% endif %}
+        <time datetime="{{ item.received_at }}">{{ format_local(item.received_at, '%b %d, %Y %I:%M %p') }}</time>
+      </header>
+      <p class="sender">{{ item.summary }}</p>
+      {% if card.address %}<p class="hint">{{ card.address }}</p>{% endif %}
+      {% if item.body %}<p class="raw-text clamp">{{ item.body }}</p>{% endif %}
+      <div class="card-actions">
+        {% if item.job_id %}
+        <a class="button-link" href="{{ url_for('job_detail', job_id=item.job_id) }}">{% if item.job_name %}{{ item.job_customer }} — {{ item.job_name }}{% else %}Open job{% endif %}</a>
+        {% elif card.match %}
+        <form method="post" action="{{ url_for('intake_link_job', activity_id=item.id) }}">
+          <button type="submit">Link to {{ card.match.customer }} — {{ card.match.job_name }}</button>
+        </form>
+        <form method="post" action="{{ url_for('intake_make_job', activity_id=item.id) }}">
+          <input type="hidden" name="force_new" value="1">
+          <button type="submit" class="secondary">Save as a new job anyway</button>
+        </form>
+        {% else %}
+        <form method="post" action="{{ url_for('intake_make_job', activity_id=item.id) }}">
+          <button type="submit">Turn into a job</button>
+        </form>
+        {% endif %}
+        {% if item.message_id %}
+        <a class="button-link secondary" href="{{ url_for('message_detail', message_id=item.message_id) }}">Review message</a>
+        {% endif %}
+        <form method="post" action="{{ url_for('activity_review', activity_id=item.id) }}">
+          <input type="hidden" name="reviewed" value="1">
+          <input type="hidden" name="next" value="{{ url_for('intake_queue') }}">
+          <button type="submit" class="secondary">Mark reviewed</button>
+        </form>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="empty">No unreviewed requests.</p>
+  {% endif %}
+</section>
+{% endblock %}
