@@ -1,7 +1,9 @@
-"""Job board, logistics, and the owner inbox for Steady Drywall.
+"""Job board, logistics, and the owner inbox for Steady Drywall LLC.
 
-Crew pay is a price for the whole job. This module stores calendar dates and
-dollar amounts only. It does not store hours, clock times, or hourly rates.
+Steady Drywall is a 50/50 partnership. The crew is paid a price for each job,
+not by the hour. A job can store a rough hours count and, for the customer
+invoice, either a flat labor price or hours times a rate. There is no clock-in,
+clock-out, or start/end time for labor.
 
 Inbound rows land in ``activity`` unreviewed. Nothing here sends mail or SMS.
 """
@@ -14,19 +16,22 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from parsing import ParsedMessage, extract_address
+from parsing import ParsedMessage, extract_address, format_phone, normalize_phone
 
 LOCAL_TZ = ZoneInfo("America/Denver")
 
 JOB_STATUSES = (
-    ("lead", "Lead"),
+    ("estimate", "Estimate"),
     ("scheduled", "Scheduled"),
-    ("hang", "Hang"),
-    ("tape_finish", "Tape/Finish"),
-    ("punch", "Punch"),
+    ("in_progress", "In progress"),
     ("done", "Done"),
     ("invoiced", "Invoiced"),
     ("paid", "Paid"),
+    # Older board values stay valid so existing rows still load and save.
+    ("lead", "Lead"),
+    ("hang", "Hang"),
+    ("tape_finish", "Tape/Finish"),
+    ("punch", "Punch"),
 )
 ORDER_STATUSES = (
     ("ordered", "Ordered"),
@@ -57,27 +62,24 @@ SOURCE_LABELS = {
     "manual": "Pasted",
     "form": "Job form",
     "assistant": "Assistant",
+    "note": "Note",
 }
 
-# Crew is paid per job. Reject these if a client tries to store them.
+# Labor is not a time clock. Reject clock-in/out and start/end times.
+# A rough hours count and an appointment time are allowed under other names.
 TIME_KEYS = {
-    "hour",
-    "hours",
-    "hourly",
-    "hourly_rate",
-    "time",
     "time_in",
     "time_out",
     "start_time",
     "end_time",
-    "duration",
-    "minutes",
     "clock_in",
     "clock_out",
+    "clock",
 }
 
 JOB_FIELDS = (
     "customer",
+    "customer_phone",
     "job_name",
     "street_address",
     "town",
@@ -85,8 +87,21 @@ JOB_FIELDS = (
     "crew",
     "start_date",
     "target_finish",
+    "appointment_time",
     "amount",
+    "hours",
+    "labor_rate",
+    "labor_mode",
+    "tax_percent",
     "notes",
+)
+LABOR_MODES = (
+    ("flat", "Flat price for the job"),
+    ("hourly", "Hours × rate"),
+)
+_STATUS_LIST_SQL = (
+    "'estimate', 'scheduled', 'in_progress', 'done', 'invoiced', 'paid', "
+    "'lead', 'hang', 'tape_finish', 'punch'"
 )
 ORDER_FIELDS = (
     "item",
@@ -171,12 +186,16 @@ def tables(kind: str) -> list[str]:
             target_finish TEXT,
             amount TEXT,
             notes TEXT NOT NULL DEFAULT '',
+            customer_phone TEXT NOT NULL DEFAULT '',
+            hours TEXT,
+            labor_rate TEXT,
+            labor_mode TEXT NOT NULL DEFAULT 'flat',
+            tax_percent TEXT,
+            appointment_time TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
-            CONSTRAINT jobs_status_check CHECK (status IN (
-                'lead', 'scheduled', 'hang', 'tape_finish', 'punch',
-                'done', 'invoiced', 'paid'
-            ))
+            CONSTRAINT jobs_status_check CHECK (status IN ({_STATUS_LIST_SQL})),
+            CONSTRAINT jobs_labor_mode_check CHECK (labor_mode IN ('flat', 'hourly'))
         )
         """,
         f"""
@@ -218,6 +237,7 @@ def tables(kind: str) -> list[str]:
         CREATE TABLE IF NOT EXISTS crew_members (
             id {pk},
             name TEXT NOT NULL UNIQUE,
+            phone TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
         )
         """,
@@ -235,7 +255,47 @@ def tables(kind: str) -> list[str]:
             external_id TEXT UNIQUE,
             received_at TEXT NOT NULL,
             reviewed_at TEXT,
+            crew_member_id INTEGER,
             CONSTRAINT activity_reviewed_check CHECK (reviewed IN (0, 1))
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS job_materials (
+            id {pk},
+            job_id INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            qty TEXT NOT NULL,
+            unit TEXT NOT NULL DEFAULT '',
+            unit_cost TEXT NOT NULL,
+            line_total TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS job_assignments (
+            id {pk},
+            job_id INTEGER NOT NULL,
+            crew_member_id INTEGER NOT NULL,
+            pay_owed TEXT,
+            pay_paid TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (job_id, crew_member_id)
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS invoice_lines (
+            id {pk},
+            invoice_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            description TEXT NOT NULL,
+            qty TEXT,
+            unit TEXT NOT NULL DEFAULT '',
+            unit_cost TEXT,
+            line_total TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0
         )
         """,
     ]
@@ -251,28 +311,179 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS job_needs_job_idx ON job_needs (job_id)",
     "CREATE INDEX IF NOT EXISTS activity_reviewed_idx ON activity (reviewed, received_at)",
     "CREATE INDEX IF NOT EXISTS activity_job_idx ON activity (job_id)",
+    "CREATE INDEX IF NOT EXISTS activity_crew_idx ON activity (crew_member_id)",
     "CREATE UNIQUE INDEX IF NOT EXISTS activity_message_idx ON activity (message_id) WHERE message_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS job_materials_job_idx ON job_materials (job_id)",
+    "CREATE INDEX IF NOT EXISTS job_assignments_job_idx ON job_assignments (job_id)",
+    "CREATE INDEX IF NOT EXISTS job_assignments_crew_idx ON job_assignments (crew_member_id)",
+    "CREATE INDEX IF NOT EXISTS invoice_lines_invoice_idx ON invoice_lines (invoice_id)",
+)
+
+
+_KNOWN_TABLES = {
+    "invoices",
+    "invoice_lines",
+    "messages",
+    "contacts",
+    "jobs",
+    "job_materials",
+    "job_assignments",
+    "material_orders",
+    "job_needs",
+    "crew_members",
+    "activity",
+}
+
+_JOB_ADD_COLUMNS = (
+    ("customer_phone", "TEXT NOT NULL DEFAULT ''"),
+    ("hours", "TEXT"),
+    ("labor_rate", "TEXT"),
+    ("labor_mode", "TEXT NOT NULL DEFAULT 'flat'"),
+    ("tax_percent", "TEXT"),
+    ("appointment_time", "TEXT"),
 )
 
 
 def migrate(db: Any) -> None:
-    """Add job links to existing invoices and messages. Safe to re-run."""
+    """Add columns and tables. Existing invoice rows and values are left as they are."""
     _add_column(db, "invoices", "job_id", "INTEGER")
     _add_column(db, "messages", "job_id", "INTEGER")
+    for column, ddl in _JOB_ADD_COLUMNS:
+        _add_column(db, "jobs", column, ddl)
+    _add_column(db, "crew_members", "phone", "TEXT NOT NULL DEFAULT ''")
+    _add_column(db, "activity", "crew_member_id", "INTEGER")
+    _widen_job_status(db)
     for statement in _INDEXES:
         db.execute(statement)
 
 
 def _add_column(db: Any, table: str, column: str, ddl: str) -> None:
-    if table not in {"invoices", "messages"}:
+    if table not in _KNOWN_TABLES:
         raise ValueError(f"Refusing to alter {table}.")
     if column in _column_names(db, table):
         return
     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
+def _widen_job_status(db: Any) -> None:
+    """Allow Estimate and In progress without rewriting existing status values."""
+    if "jobs" not in _existing_tables(db):
+        return
+    if db.kind == "postgres":
+        status_def = db.execute(
+            """
+            SELECT pg_get_constraintdef(oid) AS def
+            FROM pg_constraint
+            WHERE conname = 'jobs_status_check'
+            """
+        ).fetchone()
+        if status_def is None or "estimate" not in (status_def["def"] or ""):
+            db.execute("ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_status_check")
+            db.execute(
+                f"ALTER TABLE jobs ADD CONSTRAINT jobs_status_check CHECK (status IN ({_STATUS_LIST_SQL}))"
+            )
+        labor_def = db.execute(
+            """
+            SELECT pg_get_constraintdef(oid) AS def
+            FROM pg_constraint
+            WHERE conname = 'jobs_labor_mode_check'
+            """
+        ).fetchone()
+        if labor_def is None:
+            db.execute(
+                "ALTER TABLE jobs ADD CONSTRAINT jobs_labor_mode_check CHECK (labor_mode IN ('flat', 'hourly'))"
+            )
+        return
+    row = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'"
+    ).fetchone()
+    sql = (row["sql"] or "") if row else ""
+    if "estimate" in sql and "in_progress" in sql:
+        return
+    _rebuild_jobs_sqlite(db)
+
+
+def _existing_tables(db: Any) -> set[str]:
+    if db.kind == "postgres":
+        rows = db.execute(
+            """
+            SELECT table_name AS name
+            FROM information_schema.tables
+            WHERE table_schema = 'public'
+            """
+        ).fetchall()
+        return {row["name"] for row in rows}
+    rows = db.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
+    ).fetchall()
+    return {row["name"] for row in rows}
+
+
+def _rebuild_jobs_sqlite(db: Any) -> None:
+    """Replace the jobs table so the status check can grow. Row values are copied."""
+    columns = _column_names(db, "jobs")
+    db.execute("PRAGMA foreign_keys = OFF")
+    db.execute(
+        f"""
+        CREATE TABLE jobs__new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer TEXT NOT NULL,
+            job_name TEXT NOT NULL,
+            street_address TEXT NOT NULL,
+            town TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'lead',
+            crew TEXT NOT NULL DEFAULT '',
+            start_date TEXT,
+            target_finish TEXT,
+            amount TEXT,
+            notes TEXT NOT NULL DEFAULT '',
+            customer_phone TEXT NOT NULL DEFAULT '',
+            hours TEXT,
+            labor_rate TEXT,
+            labor_mode TEXT NOT NULL DEFAULT 'flat',
+            tax_percent TEXT,
+            appointment_time TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            CONSTRAINT jobs_status_check CHECK (status IN ({_STATUS_LIST_SQL})),
+            CONSTRAINT jobs_labor_mode_check CHECK (labor_mode IN ('flat', 'hourly'))
+        )
+        """
+    )
+    shared = [
+        name
+        for name in (
+            "id",
+            "customer",
+            "job_name",
+            "street_address",
+            "town",
+            "status",
+            "crew",
+            "start_date",
+            "target_finish",
+            "amount",
+            "notes",
+            "customer_phone",
+            "hours",
+            "labor_rate",
+            "labor_mode",
+            "tax_percent",
+            "appointment_time",
+            "created_at",
+            "updated_at",
+        )
+        if name in columns
+    ]
+    listed = ", ".join(shared)
+    db.execute(f"INSERT INTO jobs__new ({listed}) SELECT {listed} FROM jobs")
+    db.execute("DROP TABLE jobs")
+    db.execute("ALTER TABLE jobs__new RENAME TO jobs")
+    db.execute("PRAGMA foreign_keys = ON")
+
+
 def _column_names(db: Any, table: str) -> set[str]:
-    if table not in {"invoices", "messages", "jobs", "material_orders", "activity", "job_needs"}:
+    if table not in _KNOWN_TABLES:
         raise ValueError(f"Refusing to inspect {table}.")
     if db.kind == "postgres":
         rows = db.execute(
@@ -324,14 +535,111 @@ def parse_amount(raw: Any) -> str | None:
     return f"{value.quantize(Decimal('0.01'))}"
 
 
+def parse_hours(raw: Any) -> str | None:
+    """Optional rough hours for a job. Not a clock time and not crew pay."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float, Decimal)):
+        cleaned = format(Decimal(str(raw)), "f")
+    else:
+        cleaned = str(raw).strip().replace(",", "")
+    if cleaned == "":
+        return None
+    try:
+        value = Decimal(cleaned)
+    except InvalidOperation as exc:
+        raise ValueError("Hours must be a number, such as 6.5.") from exc
+    if value < 0 or value > Decimal("1000"):
+        raise ValueError("Hours must be between 0 and 1000.")
+    return f"{value.quantize(Decimal('0.01'))}"
+
+
+def parse_percent(raw: Any) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    cleaned = str(raw).strip().replace("%", "").replace(",", "")
+    if cleaned == "":
+        return None
+    try:
+        value = Decimal(cleaned)
+    except InvalidOperation as exc:
+        raise ValueError("Tax must be a percent, such as 0 or 8.5.") from exc
+    if value < 0 or value > Decimal("100"):
+        raise ValueError("Tax percent must be between 0 and 100.")
+    return f"{value.quantize(Decimal('0.001'))}"
+
+
+def parse_appointment(raw: Any) -> str | None:
+    """A time of day on the schedule. This is not a clock-in or clock-out."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip().lower().replace(".", "")
+    if text == "":
+        return None
+    match = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", text)
+    if not match:
+        raise ValueError("Appointment time must be a time of day, such as 09:30.")
+    hour = int(match.group(1))
+    minute = int(match.group(2) or "0")
+    ampm = match.group(3)
+    if minute > 59:
+        raise ValueError("Appointment time must be a time of day, such as 09:30.")
+    if ampm:
+        if hour < 1 or hour > 12:
+            raise ValueError("Appointment time must be a time of day, such as 09:30.")
+        if ampm == "pm" and hour != 12:
+            hour += 12
+        if ampm == "am" and hour == 12:
+            hour = 0
+    elif hour > 23:
+        raise ValueError("Appointment time must be a time of day, such as 09:30.")
+    return f"{hour:02d}:{minute:02d}"
+
+
+def appointment_in_quiet_hour(value: str | None) -> bool:
+    if not value or ":" not in value:
+        return False
+    hour_text, minute_text = value.split(":", 1)
+    try:
+        minutes = int(hour_text) * 60 + int(minute_text)
+    except ValueError:
+        return False
+    return 11 * 60 <= minutes < 12 * 60
+
+
+def schedule_warnings(start_date: str | None, appointment_time: str | None = None) -> list[str]:
+    """Sunday is a warning, not a block. Saturday is allowed. 11:00–11:59 is avoided."""
+    notes: list[str] = []
+    if start_date:
+        try:
+            day = datetime.strptime(str(start_date)[:10], "%Y-%m-%d")
+        except ValueError:
+            day = None
+        if day is not None and day.weekday() == 6:
+            notes.append("No jobs on Sundays. Pick another day if you can.")
+    if appointment_in_quiet_hour(appointment_time):
+        notes.append("Avoid 11 AM to 12 PM. Pick a different hour if you can.")
+    return notes
+
+
+def _clean_phone(raw: Any) -> tuple[str, str | None]:
+    text = _clip(raw, 40)
+    if not text:
+        return "", None
+    digits = normalize_phone(text)
+    if not digits:
+        return "", "Enter a 10-digit US phone number, or leave phone blank."
+    return digits, None
+
+
 def reject_time_tracking(payload: dict | None) -> str | None:
-    """Return an error when a payload tries to store hours or clock times."""
+    """Return an error when a payload tries to store clock-in or clock-out times."""
     if not isinstance(payload, dict):
         return None
     found = [str(key) for key in payload if str(key).strip().lower() in TIME_KEYS]
     if not found:
         return None
-    return "Crew is paid per job. Send a job amount instead of hours."
+    return "Crew is paid per job. Don't send clock-in, clock-out, or start and end times."
 
 
 def source_label(source: str | None) -> str:
@@ -352,23 +660,36 @@ def order_status_label(status: str | None) -> str:
 def blank_job_form() -> dict[str, str]:
     return {
         "customer": "",
+        "customer_phone": "",
         "job_name": "",
         "street_address": "",
         "town": "",
-        "status": "lead",
+        "status": "estimate",
         "crew": "",
         "start_date": "",
         "target_finish": "",
+        "appointment_time": "",
         "amount": "",
+        "hours": "",
+        "labor_rate": "",
+        "labor_mode": "flat",
+        "tax_percent": "",
         "notes": "",
     }
 
 
 def job_form_values(row: Any) -> dict[str, str]:
     values = blank_job_form()
+    keys = set(row.keys())
     for key in values:
+        if key not in keys:
+            continue
         raw = row[key]
         values[key] = "" if raw is None else str(raw)
+    if values["customer_phone"]:
+        values["customer_phone"] = format_phone(values["customer_phone"]) or values["customer_phone"]
+    if not values["labor_mode"]:
+        values["labor_mode"] = "flat"
     return values
 
 
@@ -378,11 +699,18 @@ def validate_job(payload: dict) -> tuple[dict[str, Any], dict[str, str]]:
     job_name = _clip(payload.get("job_name"), 200)
     street = re.sub(r"\s+", " ", _clip(payload.get("street_address"), 300))
     town = re.sub(r"\s+", " ", _clip(payload.get("town"), 120))
-    status = _clip(payload.get("status") or "lead", 40).lower().replace(" ", "_").replace("/", "_")
+    status = _clip(payload.get("status") or "estimate", 40).lower().replace(" ", "_").replace("/", "_")
     if status == "tape":
         status = "tape_finish"
+    if status in {"inprogress", "in-progress"}:
+        status = "in_progress"
     crew = _clip(payload.get("crew"), 300)
     notes = _clip(payload.get("notes"), 8000)
+    phone = ""
+    if _clip(payload.get("customer_phone"), 40):
+        phone = normalize_phone(payload.get("customer_phone"))
+        if not phone:
+            errors["customer_phone"] = "Enter a 10-digit US phone number, or leave phone blank."
     if not customer:
         errors["customer"] = "Customer is required."
     if not job_name:
@@ -390,8 +718,16 @@ def validate_job(payload: dict) -> tuple[dict[str, Any], dict[str, str]]:
     if not street:
         errors["street_address"] = "Street address is required."
     if status not in _STATUS_KEYS:
-        errors["status"] = "Choose a status from Lead through Paid."
-        status = "lead"
+        errors["status"] = "Choose a status from Estimate through Paid."
+        status = "estimate"
+    labor_mode = _clip(payload.get("labor_mode") or "flat", 20).lower().replace(" ", "_")
+    if labor_mode in {"job", "flat_price", "per_job"}:
+        labor_mode = "flat"
+    if labor_mode in {"hour", "hours", "rate"}:
+        labor_mode = "hourly"
+    if labor_mode not in {"flat", "hourly"}:
+        errors["labor_mode"] = "Labor is a flat price for the job, or hours times a rate."
+        labor_mode = "flat"
     try:
         start_date = _parse_date(payload.get("start_date"), "Start date")
     except ValueError as exc:
@@ -408,10 +744,34 @@ def validate_job(payload: dict) -> tuple[dict[str, Any], dict[str, str]]:
             amount = parse_amount(payload.get("amount"))
         except ValueError as exc:
             errors["amount"] = str(exc)
+    hours = None
+    if payload.get("hours") not in (None, ""):
+        try:
+            hours = parse_hours(payload.get("hours"))
+        except ValueError as exc:
+            errors["hours"] = str(exc)
+    labor_rate = None
+    if payload.get("labor_rate") not in (None, ""):
+        try:
+            labor_rate = parse_amount(payload.get("labor_rate"))
+        except ValueError as exc:
+            errors["labor_rate"] = str(exc)
+    tax_percent = None
+    if payload.get("tax_percent") not in (None, ""):
+        try:
+            tax_percent = parse_percent(payload.get("tax_percent"))
+        except ValueError as exc:
+            errors["tax_percent"] = str(exc)
+    try:
+        appointment_time = parse_appointment(payload.get("appointment_time"))
+    except ValueError as exc:
+        errors["appointment_time"] = str(exc)
+        appointment_time = None
     if start_date and target_finish and target_finish < start_date:
         errors["target_finish"] = "Target finish is on or after the start date."
     clean = {
         "customer": customer,
+        "customer_phone": phone,
         "job_name": job_name,
         "street_address": street,
         "town": town,
@@ -419,7 +779,12 @@ def validate_job(payload: dict) -> tuple[dict[str, Any], dict[str, str]]:
         "crew": crew,
         "start_date": start_date,
         "target_finish": target_finish,
+        "appointment_time": appointment_time,
         "amount": amount,
+        "hours": hours,
+        "labor_rate": labor_rate,
+        "labor_mode": labor_mode,
+        "tax_percent": tax_percent,
         "notes": notes,
     }
     return clean, errors
@@ -542,8 +907,10 @@ def create_job(db: Any, clean: dict[str, Any]) -> int:
         """
         INSERT INTO jobs (
             customer, job_name, street_address, town, status, crew,
-            start_date, target_finish, amount, notes, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            start_date, target_finish, amount, notes,
+            customer_phone, hours, labor_rate, labor_mode, tax_percent,
+            appointment_time, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING id
         """,
         (
@@ -557,6 +924,12 @@ def create_job(db: Any, clean: dict[str, Any]) -> int:
             clean["target_finish"],
             clean["amount"],
             clean["notes"],
+            clean.get("customer_phone") or "",
+            clean.get("hours"),
+            clean.get("labor_rate"),
+            clean.get("labor_mode") or "flat",
+            clean.get("tax_percent"),
+            clean.get("appointment_time"),
             now,
             now,
         ),
@@ -573,7 +946,8 @@ def update_job(db: Any, job_id: int, clean: dict[str, Any]) -> None:
         UPDATE jobs SET
             customer = ?, job_name = ?, street_address = ?, town = ?, status = ?,
             crew = ?, start_date = ?, target_finish = ?, amount = ?, notes = ?,
-            updated_at = ?
+            customer_phone = ?, hours = ?, labor_rate = ?, labor_mode = ?,
+            tax_percent = ?, appointment_time = ?, updated_at = ?
         WHERE id = ?
         """,
         (
@@ -587,6 +961,12 @@ def update_job(db: Any, job_id: int, clean: dict[str, Any]) -> None:
             clean["target_finish"],
             clean["amount"],
             clean["notes"],
+            clean.get("customer_phone") or "",
+            clean.get("hours"),
+            clean.get("labor_rate"),
+            clean.get("labor_mode") or "flat",
+            clean.get("tax_percent"),
+            clean.get("appointment_time"),
             now_iso(),
             job_id,
         ),
@@ -858,15 +1238,18 @@ def list_crew(db: Any) -> list[Any]:
     return db.execute("SELECT * FROM crew_members ORDER BY name").fetchall()
 
 
-def add_crew_member(db: Any, name: str) -> str | None:
-    """Remember a name Max can type onto a job. This does not assign anyone."""
+def add_crew_member(db: Any, name: str, phone: str = "") -> str | None:
+    """Remember a name and phone. This does not assign anyone to a job."""
     cleaned = _clip(name, 80)
     if not cleaned:
         return "Enter a name."
+    stored_phone, phone_error = _clean_phone(phone)
+    if phone_error:
+        return phone_error
     try:
         db.execute(
-            "INSERT INTO crew_members (name, created_at) VALUES (?, ?)",
-            (cleaned, now_iso()),
+            "INSERT INTO crew_members (name, phone, created_at) VALUES (?, ?, ?)",
+            (cleaned, stored_phone, now_iso()),
         )
         db.commit()
     except Exception as exc:
@@ -875,11 +1258,6 @@ def add_crew_member(db: Any, name: str) -> str | None:
             return "That name is already on the crew list."
         raise
     return None
-
-
-def remove_crew_member(db: Any, member_id: int) -> None:
-    db.execute("DELETE FROM crew_members WHERE id = ?", (member_id,))
-    db.commit()
 
 
 def append_crew(db: Any, job_id: int, name: str) -> bool:
@@ -933,6 +1311,7 @@ def record_activity(
     message_id: int | None = None,
     external_id: str | None = None,
     received_at: str | None = None,
+    crew_member_id: int | None = None,
 ) -> dict[str, Any]:
     """Store one inbox row. New rows are unreviewed. A repeated external id returns the first row."""
     external_id = (external_id or "").strip()[:255] or None
@@ -949,14 +1328,17 @@ def record_activity(
             job_id = int(matched["id"])
     if job_id is not None and get_job(db, int(job_id)) is None:
         raise LookupError("Unknown job.")
+    if crew_member_id is not None and get_crew_member(db, int(crew_member_id)) is None:
+        raise LookupError("Unknown crew member.")
     received = received_at or now_iso()
     try:
         row = db.execute(
             """
             INSERT INTO activity (
                 source, sender, summary, body, address, reviewed,
-                job_id, message_id, external_id, received_at, reviewed_at
-            ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL)
+                job_id, message_id, external_id, received_at, reviewed_at,
+                crew_member_id
+            ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL, ?)
             RETURNING id
             """,
             (
@@ -969,6 +1351,7 @@ def record_activity(
                 int(message_id) if message_id else None,
                 external_id,
                 received,
+                int(crew_member_id) if crew_member_id else None,
             ),
         ).fetchone()
         db.commit()
@@ -998,9 +1381,11 @@ def _activity_row(db: Any, activity_id: int) -> Any:
     return db.execute(
         """
         SELECT a.*, j.customer AS job_customer, j.job_name AS job_name,
-               j.town AS job_town, j.street_address AS job_street
+               j.town AS job_town, j.street_address AS job_street,
+               c.name AS crew_name, c.phone AS crew_phone
         FROM activity a
         LEFT JOIN jobs j ON j.id = a.job_id
+        LEFT JOIN crew_members c ON c.id = a.crew_member_id
         WHERE a.id = ?
         """,
         (activity_id,),
@@ -1012,6 +1397,8 @@ def list_activity(
     *,
     reviewed: bool | None = None,
     job_id: int | None = None,
+    crew_member_id: int | None = None,
+    sources: tuple[str, ...] | None = None,
     limit: int = 200,
 ) -> list[Any]:
     clauses: list[str] = []
@@ -1022,6 +1409,13 @@ def list_activity(
     if job_id is not None:
         clauses.append("a.job_id = ?")
         params.append(job_id)
+    if crew_member_id is not None:
+        clauses.append("a.crew_member_id = ?")
+        params.append(crew_member_id)
+    if sources:
+        placeholders = ", ".join("?" for _ in sources)
+        clauses.append(f"a.source IN ({placeholders})")
+        params.extend(sources)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     safe_limit = max(1, min(int(limit), 500))
     params.append(safe_limit)
@@ -1029,9 +1423,11 @@ def list_activity(
         f"""
         SELECT a.*, j.customer AS job_customer, j.job_name AS job_name,
                j.town AS job_town, j.street_address AS job_street,
+               c.name AS crew_name, c.phone AS crew_phone,
                m.invoice_id AS invoice_id, i.invoice_number AS invoice_number
         FROM activity a
         LEFT JOIN jobs j ON j.id = a.job_id
+        LEFT JOIN crew_members c ON c.id = a.crew_member_id
         LEFT JOIN messages m ON m.id = a.message_id
         LEFT JOIN invoices i ON i.id = m.invoice_id
         {where}
@@ -1097,6 +1493,8 @@ def activity_to_dict(row: Any, *, duplicate: bool = False) -> dict[str, Any]:
         "job_id": int(row["job_id"]) if row["job_id"] else None,
         "job": job,
         "message_id": int(row["message_id"]) if row["message_id"] else None,
+        "crew_member_id": int(row["crew_member_id"]) if "crew_member_id" in keys and row["crew_member_id"] else None,
+        "crew_name": row["crew_name"] if "crew_name" in keys and row["crew_name"] else "",
         "external_id": row["external_id"],
         "received_at": row["received_at"],
         "reviewed_at": row["reviewed_at"],
@@ -1105,9 +1503,11 @@ def activity_to_dict(row: Any, *, duplicate: bool = False) -> dict[str, Any]:
 
 
 def job_to_dict(row: Any, *, detail: dict | None = None) -> dict[str, Any]:
+    keys = set(row.keys())
     data = {
         "id": int(row["id"]),
         "customer": row["customer"],
+        "customer_phone": row["customer_phone"] if "customer_phone" in keys else "",
         "job_name": row["job_name"],
         "street_address": row["street_address"],
         "town": row["town"] or "",
@@ -1115,7 +1515,12 @@ def job_to_dict(row: Any, *, detail: dict | None = None) -> dict[str, Any]:
         "crew": row["crew"] or "",
         "start_date": row["start_date"],
         "target_finish": row["target_finish"],
+        "appointment_time": row["appointment_time"] if "appointment_time" in keys else None,
         "amount": row["amount"],
+        "hours": row["hours"] if "hours" in keys else None,
+        "labor_rate": row["labor_rate"] if "labor_rate" in keys else None,
+        "labor_mode": (row["labor_mode"] if "labor_mode" in keys and row["labor_mode"] else "flat"),
+        "tax_percent": row["tax_percent"] if "tax_percent" in keys else None,
         "notes": row["notes"] or "",
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -1181,6 +1586,9 @@ def job_detail_dict(db: Any, row: Any) -> dict[str, Any]:
         row,
         detail={
             "material_orders": [order_to_dict(item) for item in list_orders(db, job_id=job_id)],
+            "materials": [material_to_dict(item) for item in list_materials(db, job_id)],
+            "assignments": [assignment_to_dict(item) for item in list_assignments(db, job_id=job_id)],
+            "totals": costing_for_job(db, row),
             "needs": [need_to_dict(item) for item in list_needs(db, job_id)],
             "invoices": [invoice_to_dict(item) for item in list_invoices_for_job(db, job_id)],
             "activity": [activity_to_dict(item) for item in list_activity(db, job_id=job_id, limit=50)],
@@ -1221,6 +1629,26 @@ def logistics_items(db: Any) -> list[dict[str, Any]]:
                 "extra": row["notes"] or "",
                 "status": row["status"],
                 "status_label": dict(NEED_STATUSES).get(row["status"], row["status"]),
+                "job_id": int(row["job_id"]),
+            }
+        )
+    for row in list_materials(db):
+        title = row["description"]
+        qty = row["qty"] or ""
+        unit = row["unit"] or ""
+        amount = f"{_trim_number(qty)} {unit}".strip()
+        if amount:
+            title = f"{amount} {row['description']}"
+        items.append(
+            {
+                "kind": "material",
+                "kind_label": "Material",
+                "date": row["start_date"] or "",
+                "title": title,
+                "detail": _job_line(row["job_customer"], row["job_name"], row["job_town"]),
+                "extra": f"${row['line_total']}" if row["line_total"] else "",
+                "status": "needed",
+                "status_label": "On the job",
                 "job_id": int(row["job_id"]),
             }
         )
@@ -1522,6 +1950,691 @@ def describe_order(job: Any, order: dict[str, Any], *, previous: Any = None) -> 
     if previous is None:
         return f"Material ordered: {item} for {name}"
     return f"Material order updated: {item} for {name}"
+
+
+def list_materials(db: Any, job_id: int | None = None) -> list[Any]:
+    if job_id is None:
+        return db.execute(
+            """
+            SELECT m.*, j.customer AS job_customer, j.job_name AS job_name,
+                   j.town AS job_town, j.street_address AS job_street,
+                   j.start_date AS start_date, j.status AS job_status
+            FROM job_materials m
+            JOIN jobs j ON j.id = m.job_id
+            ORDER BY COALESCE(j.start_date, '9999-99-99'), m.position, m.id
+            """
+        ).fetchall()
+    return db.execute(
+        """
+        SELECT * FROM job_materials
+        WHERE job_id = ?
+        ORDER BY position, id
+        """,
+        (job_id,),
+    ).fetchall()
+
+
+def material_to_dict(row: Any) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "job_id": int(row["job_id"]),
+        "description": row["description"],
+        "qty": row["qty"],
+        "unit": row["unit"] or "",
+        "unit_cost": row["unit_cost"],
+        "line_total": row["line_total"],
+        "position": int(row["position"] or 0),
+    }
+
+
+def validate_material_line(payload: dict) -> tuple[dict[str, Any] | None, dict[str, str]]:
+    description = _clip(payload.get("description"), 200)
+    unit = _clip(payload.get("unit"), 40)
+    if not description:
+        return None, {}
+    errors: dict[str, str] = {}
+    try:
+        qty = parse_hours(payload.get("qty") if payload.get("qty") not in (None, "") else "1")
+    except ValueError:
+        errors["qty"] = f"Qty for {description} must be a number."
+        qty = None
+    try:
+        unit_cost = parse_amount(payload.get("unit_cost"))
+    except ValueError:
+        errors["unit_cost"] = f"Unit cost for {description} must be a dollar amount."
+        unit_cost = None
+    if unit_cost is None and "unit_cost" not in errors:
+        errors["unit_cost"] = f"Unit cost for {description} is required."
+    if errors:
+        return None, errors
+    line_total = _money(Decimal(qty or "0") * Decimal(unit_cost or "0"))
+    return (
+        {
+            "description": description,
+            "qty": qty or "0.00",
+            "unit": unit,
+            "unit_cost": unit_cost,
+            "line_total": line_total,
+        },
+        {},
+    )
+
+
+def materials_from_form(form: Any) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    descriptions = form.getlist("material_description") if hasattr(form, "getlist") else []
+    qtys = form.getlist("material_qty") if hasattr(form, "getlist") else []
+    units = form.getlist("material_unit") if hasattr(form, "getlist") else []
+    costs = form.getlist("material_unit_cost") if hasattr(form, "getlist") else []
+    lines: list[dict[str, Any]] = []
+    errors: dict[str, str] = {}
+    width = max(len(descriptions), len(qtys), len(units), len(costs))
+    for index in range(width):
+        payload = {
+            "description": descriptions[index] if index < len(descriptions) else "",
+            "qty": qtys[index] if index < len(qtys) else "",
+            "unit": units[index] if index < len(units) else "",
+            "unit_cost": costs[index] if index < len(costs) else "",
+        }
+        clean, line_errors = validate_material_line(payload)
+        if line_errors and payload["description"].strip():
+            errors.update({f"material_{index}": next(iter(line_errors.values()))})
+        elif clean:
+            lines.append(clean)
+    return lines, errors
+
+
+def replace_materials(db: Any, job_id: int, lines: list[dict[str, Any]]) -> None:
+    now = now_iso()
+    db.execute("DELETE FROM job_materials WHERE job_id = ?", (job_id,))
+    for position, line in enumerate(lines):
+        db.execute(
+            """
+            INSERT INTO job_materials (
+                job_id, description, qty, unit, unit_cost, line_total,
+                position, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                line["description"],
+                line["qty"],
+                line["unit"],
+                line["unit_cost"],
+                line["line_total"],
+                position,
+                now,
+                now,
+            ),
+        )
+    db.commit()
+
+
+def blank_material_rows(count: int = 1) -> list[dict[str, str]]:
+    return [
+        {"description": "", "qty": "", "unit": "", "unit_cost": "", "line_total": ""}
+        for _ in range(count)
+    ]
+
+
+def material_form_rows(rows: list[Any], *, blanks: int = 1) -> list[dict[str, str]]:
+    filled = []
+    for row in rows:
+        if isinstance(row, dict):
+            filled.append(
+                {
+                    "description": row.get("description") or "",
+                    "qty": row.get("qty") or "",
+                    "unit": row.get("unit") or "",
+                    "unit_cost": row.get("unit_cost") or "",
+                    "line_total": row.get("line_total") or "",
+                }
+            )
+        else:
+            filled.append(
+                {
+                    "description": row["description"] or "",
+                    "qty": row["qty"] or "",
+                    "unit": row["unit"] or "",
+                    "unit_cost": row["unit_cost"] or "",
+                    "line_total": row["line_total"] or "",
+                }
+            )
+    filled.extend(blank_material_rows(blanks))
+    return filled
+
+
+def submitted_material_rows(form: Any) -> list[dict[str, str]]:
+    descriptions = form.getlist("material_description") if hasattr(form, "getlist") else []
+    qtys = form.getlist("material_qty") if hasattr(form, "getlist") else []
+    units = form.getlist("material_unit") if hasattr(form, "getlist") else []
+    costs = form.getlist("material_unit_cost") if hasattr(form, "getlist") else []
+    width = max(len(descriptions), len(qtys), len(units), len(costs), 1)
+    rows = []
+    for index in range(width):
+        rows.append(
+            {
+                "description": descriptions[index] if index < len(descriptions) else "",
+                "qty": qtys[index] if index < len(qtys) else "",
+                "unit": units[index] if index < len(units) else "",
+                "unit_cost": costs[index] if index < len(costs) else "",
+                "line_total": "",
+            }
+        )
+    return rows
+
+
+def get_crew_member(db: Any, member_id: int) -> Any:
+    return db.execute("SELECT * FROM crew_members WHERE id = ?", (member_id,)).fetchone()
+
+
+def update_crew_member(db: Any, member_id: int, name: str, phone: str = "") -> str | None:
+    member = get_crew_member(db, member_id)
+    if member is None:
+        return "That crew member is not on the list."
+    cleaned = _clip(name, 80)
+    if not cleaned:
+        return "Enter a name."
+    stored_phone, phone_error = _clean_phone(phone)
+    if phone_error:
+        return phone_error
+    try:
+        db.execute(
+            "UPDATE crew_members SET name = ?, phone = ? WHERE id = ?",
+            (cleaned, stored_phone, member_id),
+        )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        if _is_unique_violation(exc):
+            return "That name is already on the crew list."
+        raise
+    return None
+
+
+def remove_crew_member(db: Any, member_id: int) -> None:
+    db.execute("DELETE FROM job_assignments WHERE crew_member_id = ?", (member_id,))
+    db.execute("UPDATE activity SET crew_member_id = NULL WHERE crew_member_id = ?", (member_id,))
+    db.execute("DELETE FROM crew_members WHERE id = ?", (member_id,))
+    db.commit()
+
+
+def list_assignments(db: Any, job_id: int | None = None, crew_member_id: int | None = None) -> list[Any]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if job_id is not None:
+        clauses.append("a.job_id = ?")
+        params.append(job_id)
+    if crew_member_id is not None:
+        clauses.append("a.crew_member_id = ?")
+        params.append(crew_member_id)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    return db.execute(
+        f"""
+        SELECT a.*, c.name AS crew_name, c.phone AS crew_phone,
+               j.customer AS job_customer, j.job_name AS job_name,
+               j.town AS job_town, j.street_address AS job_street,
+               j.start_date AS job_start, j.status AS job_status
+        FROM job_assignments a
+        JOIN crew_members c ON c.id = a.crew_member_id
+        JOIN jobs j ON j.id = a.job_id
+        {where}
+        ORDER BY c.name, j.id DESC
+        """,
+        tuple(params),
+    ).fetchall()
+
+
+def assignment_to_dict(row: Any) -> dict[str, Any]:
+    keys = set(row.keys())
+    return {
+        "id": int(row["id"]),
+        "job_id": int(row["job_id"]),
+        "crew_member_id": int(row["crew_member_id"]),
+        "crew_name": row["crew_name"] if "crew_name" in keys else "",
+        "crew_phone": row["crew_phone"] if "crew_phone" in keys else "",
+        "pay_owed": row["pay_owed"],
+        "pay_paid": row["pay_paid"],
+        "job_name": row["job_name"] if "job_name" in keys else "",
+        "job_customer": row["job_customer"] if "job_customer" in keys else "",
+    }
+
+
+def assign_crew(
+    db: Any,
+    job_id: int,
+    crew_member_id: int,
+    *,
+    pay_owed: str | None,
+    pay_paid: str | None,
+) -> str | None:
+    if get_job(db, job_id) is None or get_crew_member(db, crew_member_id) is None:
+        return "Choose a person who is on the crew list."
+    now = now_iso()
+    existing = db.execute(
+        """
+        SELECT id FROM job_assignments
+        WHERE job_id = ? AND crew_member_id = ?
+        """,
+        (job_id, crew_member_id),
+    ).fetchone()
+    if existing:
+        db.execute(
+            """
+            UPDATE job_assignments
+            SET pay_owed = ?, pay_paid = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (pay_owed, pay_paid, now, int(existing["id"])),
+        )
+    else:
+        db.execute(
+            """
+            INSERT INTO job_assignments (
+                job_id, crew_member_id, pay_owed, pay_paid, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (job_id, crew_member_id, pay_owed, pay_paid, now, now),
+        )
+    db.commit()
+    member = get_crew_member(db, crew_member_id)
+    if member is not None:
+        append_crew(db, job_id, member["name"])
+    return None
+
+
+def update_assignment(db: Any, assignment_id: int, pay_owed: str | None, pay_paid: str | None) -> bool:
+    row = db.execute("SELECT id FROM job_assignments WHERE id = ?", (assignment_id,)).fetchone()
+    if row is None:
+        return False
+    db.execute(
+        "UPDATE job_assignments SET pay_owed = ?, pay_paid = ?, updated_at = ? WHERE id = ?",
+        (pay_owed, pay_paid, now_iso(), assignment_id),
+    )
+    db.commit()
+    return True
+
+
+def delete_assignment(db: Any, assignment_id: int) -> int | None:
+    row = db.execute(
+        "SELECT job_id FROM job_assignments WHERE id = ?",
+        (assignment_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    db.execute("DELETE FROM job_assignments WHERE id = ?", (assignment_id,))
+    db.commit()
+    return int(row["job_id"])
+
+
+def crew_directory(db: Any) -> list[dict[str, Any]]:
+    """Each person, the jobs they are on, and what is owed and paid."""
+    people = []
+    for member in list_crew(db):
+        rows = list_assignments(db, crew_member_id=int(member["id"]))
+        owed = money_sum([row["pay_owed"] for row in rows])
+        paid = money_sum([row["pay_paid"] for row in rows])
+        balance = None
+        if owed is not None or paid is not None:
+            balance = _money(Decimal(owed or "0") - Decimal(paid or "0"))
+        people.append(
+            {
+                "id": int(member["id"]),
+                "name": member["name"],
+                "phone": member["phone"] or "",
+                "jobs": [assignment_to_dict(row) for row in rows],
+                "pay_owed": owed,
+                "pay_paid": paid,
+                "balance": balance,
+            }
+        )
+    return people
+
+
+def _trim_number(value: Any) -> str:
+    text = str(value or "")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def _money(value: Decimal) -> str:
+    return f"{value.quantize(Decimal('0.01'))}"
+
+
+def _decimal(value: Any) -> Decimal:
+    if value in (None, ""):
+        return Decimal("0")
+    try:
+        return Decimal(str(value))
+    except InvalidOperation:
+        return Decimal("0")
+
+
+def labor_amount(job: Any) -> str:
+    """Customer labor. Flat is the job price. Hourly is hours times the rate."""
+    mode = "flat"
+    hours = None
+    rate = None
+    amount = None
+    if isinstance(job, dict):
+        mode = job.get("labor_mode") or "flat"
+        hours = job.get("hours")
+        rate = job.get("labor_rate")
+        amount = job.get("amount")
+    else:
+        keys = set(job.keys())
+        if "labor_mode" in keys and job["labor_mode"]:
+            mode = job["labor_mode"]
+        hours = job["hours"] if "hours" in keys else None
+        rate = job["labor_rate"] if "labor_rate" in keys else None
+        amount = job["amount"]
+    if mode == "hourly":
+        return _money(_decimal(hours) * _decimal(rate))
+    return _money(_decimal(amount))
+
+
+def costing_totals(job: Any, materials: list[Any]) -> dict[str, str]:
+    subtotal = Decimal("0")
+    for row in materials:
+        if isinstance(row, dict):
+            subtotal += _decimal(row.get("line_total"))
+        else:
+            subtotal += _decimal(row["line_total"])
+    labor = _decimal(labor_amount(job))
+    if isinstance(job, dict):
+        percent = job.get("tax_percent")
+        mode = job.get("labor_mode") or "flat"
+        hours = job.get("hours")
+    else:
+        keys = set(job.keys())
+        percent = job["tax_percent"] if "tax_percent" in keys else None
+        mode = job["labor_mode"] if "labor_mode" in keys and job["labor_mode"] else "flat"
+        hours = job["hours"] if "hours" in keys else None
+    tax = (subtotal + labor) * _decimal(percent) / Decimal("100")
+    grand = subtotal + labor + tax
+    return {
+        "materials_subtotal": _money(subtotal),
+        "labor": _money(labor),
+        "labor_mode": mode,
+        "hours": "" if hours in (None, "") else str(hours),
+        "tax": _money(tax),
+        "tax_percent": "" if percent in (None, "") else str(percent),
+        "grand": _money(grand),
+    }
+
+
+def costing_for_job(db: Any, job: Any) -> dict[str, str]:
+    return costing_totals(job, list_materials(db, int(job["id"])))
+
+
+def invoice_lines_for_job(db: Any, job: Any) -> list[dict[str, Any]]:
+    """Snapshot rows for a customer invoice. Crew pay is not included."""
+    lines: list[dict[str, Any]] = []
+    for row in list_materials(db, int(job["id"])):
+        qty = row["qty"] or ""
+        unit = row["unit"] or ""
+        label = row["description"]
+        lines.append(
+            {
+                "kind": "material",
+                "description": label,
+                "qty": qty,
+                "unit": unit,
+                "unit_cost": row["unit_cost"],
+                "line_total": row["line_total"],
+            }
+        )
+    totals = costing_for_job(db, job)
+    if totals["labor_mode"] == "hourly" and totals["hours"]:
+        rate = job["labor_rate"] if "labor_rate" in set(job.keys()) else None
+        labor_label = f"Labor ({totals['hours']} h × {rate or '0.00'})"
+    else:
+        labor_label = "Labor for the job"
+    lines.append(
+        {
+            "kind": "labor",
+            "description": labor_label,
+            "qty": totals["hours"] or None,
+            "unit": "h" if totals["labor_mode"] == "hourly" and totals["hours"] else "",
+            "unit_cost": job["labor_rate"] if totals["labor_mode"] == "hourly" else job["amount"],
+            "line_total": totals["labor"],
+        }
+    )
+    if _decimal(totals["tax"]) > 0:
+        lines.append(
+            {
+                "kind": "tax",
+                "description": f"Tax ({totals['tax_percent']}%)",
+                "qty": None,
+                "unit": "",
+                "unit_cost": None,
+                "line_total": totals["tax"],
+            }
+        )
+    return lines
+
+
+def replace_invoice_lines(db: Any, invoice_id: int, lines: list[dict[str, Any]]) -> None:
+    db.execute("DELETE FROM invoice_lines WHERE invoice_id = ?", (invoice_id,))
+    for position, line in enumerate(lines):
+        db.execute(
+            """
+            INSERT INTO invoice_lines (
+                invoice_id, kind, description, qty, unit, unit_cost, line_total, position
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                invoice_id,
+                line["kind"],
+                line["description"],
+                line.get("qty"),
+                line.get("unit") or "",
+                line.get("unit_cost"),
+                line["line_total"],
+                position,
+            ),
+        )
+    db.commit()
+
+
+def list_invoice_lines(db: Any, invoice_id: int) -> list[Any]:
+    return db.execute(
+        """
+        SELECT * FROM invoice_lines
+        WHERE invoice_id = ?
+        ORDER BY position, id
+        """,
+        (invoice_id,),
+    ).fetchall()
+
+
+def jobs_on_day(jobs_rows: list[Any], day: str) -> list[Any]:
+    found = []
+    for job in jobs_rows:
+        start = job["start_date"]
+        finish = job["target_finish"]
+        if start and finish and start <= day <= finish:
+            found.append(job)
+        elif start and not finish and start == day:
+            found.append(job)
+        elif finish and not start and finish == day:
+            found.append(job)
+    return found
+
+
+def schedule_days(db: Any, anchor: date | None = None) -> tuple[str, str, list[dict[str, Any]]]:
+    """Monday–Sunday list. A job shows on each day from its start through its finish."""
+    start, end = week_bounds(anchor)
+    rows = db.execute(
+        "SELECT * FROM jobs ORDER BY COALESCE(start_date, target_finish, '9999-99-99'), id"
+    ).fetchall()
+    days = []
+    cursor = datetime.strptime(start, "%Y-%m-%d").date()
+    last = datetime.strptime(end, "%Y-%m-%d").date()
+    while cursor <= last:
+        iso = cursor.isoformat()
+        day_jobs = []
+        for job in jobs_on_day(rows, iso):
+            day_key = iso if cursor.weekday() == 6 else None
+            day_jobs.append(
+                {
+                    "job": job,
+                    "warnings": schedule_warnings(day_key, job["appointment_time"]),
+                }
+            )
+        days.append(
+            {
+                "date": iso,
+                "weekday": cursor.strftime("%A"),
+                "sunday": cursor.weekday() == 6,
+                "saturday": cursor.weekday() == 5,
+                "jobs": day_jobs,
+            }
+        )
+        cursor += timedelta(days=1)
+    return start, end, days
+
+
+def open_job_from_activity(db: Any, activity_id: int, *, force_new: bool = False) -> tuple[int | None, str]:
+    """Turn an unreviewed request into a board job, or link it when the street matches."""
+    activity = db.execute("SELECT * FROM activity WHERE id = ?", (activity_id,)).fetchone()
+    if activity is None:
+        return None, "That note is not in the inbox."
+    if activity["job_id"] and not force_new:
+        return int(activity["job_id"]), "This is already tied to a job."
+    address = activity["address"] or ""
+    customer = ""
+    phone = ""
+    notes = activity["body"] or activity["summary"] or ""
+    job_name = _clip(activity["summary"], 120) or "Inbound job"
+    message = None
+    if activity["message_id"]:
+        message = db.execute(
+            "SELECT * FROM messages WHERE id = ?",
+            (int(activity["message_id"]),),
+        ).fetchone()
+        if message is not None:
+            parsed = ParsedMessage.from_json(message["parsed_json"])
+            address = parsed.address or address or _message_address(message)
+            customer = parsed.client_name or ""
+            phone = parsed.phone or ""
+            notes = message["raw_text"] or notes
+            first = re.sub(r"\s+", " ", (parsed.description or notes)).strip()
+            job_name = _clip(first, 120) or job_name
+    if not address:
+        address = extract_address(notes) or extract_address(activity["summary"] or "")
+    if not customer:
+        customer = _clip(activity["sender"], 160) or "Inbound"
+    street, town = split_street_town(address)
+    if not street_parts(street)[0]:
+        return None, "Add a street address before turning this into a job."
+    matched = find_job_by_address(db, address)
+    if matched is not None and not force_new:
+        job_id = int(matched["id"])
+        _link_activity_job(db, activity, job_id)
+        return job_id, "Linked to the job already at this street."
+    stored_phone, _phone_error = _clean_phone(phone)
+    job_id = create_job(
+        db,
+        {
+            "customer": customer,
+            "customer_phone": stored_phone,
+            "job_name": job_name,
+            "street_address": street or address,
+            "town": town,
+            "status": "estimate",
+            "crew": "",
+            "start_date": None,
+            "target_finish": None,
+            "appointment_time": None,
+            "amount": None,
+            "hours": None,
+            "labor_rate": None,
+            "labor_mode": "flat",
+            "tax_percent": None,
+            "notes": notes,
+        },
+    )
+    _link_activity_job(db, activity, job_id)
+    return job_id, "Job saved from that request."
+
+
+def link_activity_to_matching_job(db: Any, activity_id: int) -> tuple[int | None, str]:
+    activity = db.execute("SELECT * FROM activity WHERE id = ?", (activity_id,)).fetchone()
+    if activity is None:
+        return None, "That note is not in the inbox."
+    address = activity["address"] or ""
+    if activity["message_id"]:
+        message = db.execute(
+            "SELECT * FROM messages WHERE id = ?",
+            (int(activity["message_id"]),),
+        ).fetchone()
+        if message is not None:
+            parsed = ParsedMessage.from_json(message["parsed_json"])
+            address = parsed.address or address or _message_address(message)
+    if not address:
+        address = extract_address(f"{activity['summary'] or ''}\n{activity['body'] or ''}")
+    matched = find_job_by_address(db, address or "")
+    if matched is None:
+        return None, "No job at that street yet."
+    job_id = int(matched["id"])
+    _link_activity_job(db, activity, job_id)
+    return job_id, "Linked to the job at that street."
+
+
+def _link_activity_job(db: Any, activity: Any, job_id: int) -> None:
+    db.execute("UPDATE activity SET job_id = ? WHERE id = ?", (job_id, int(activity["id"])))
+    if activity["message_id"]:
+        db.execute(
+            "UPDATE messages SET job_id = ? WHERE id = ?",
+            (job_id, int(activity["message_id"])),
+        )
+        message = db.execute(
+            "SELECT invoice_id FROM messages WHERE id = ?",
+            (int(activity["message_id"]),),
+        ).fetchone()
+        if message and message["invoice_id"]:
+            db.execute(
+                """
+                UPDATE invoices
+                SET job_id = ?, updated_at = ?
+                WHERE id = ? AND job_id IS NULL
+                """,
+                (job_id, now_iso(), int(message["invoice_id"])),
+            )
+    db.commit()
+
+
+def backup_payload(db: Any) -> dict[str, Any]:
+    """Read-only copy of every app table. Secrets are not stored in these tables."""
+    tables: dict[str, list[dict[str, Any]]] = {}
+    for name in (
+        "invoices",
+        "invoice_lines",
+        "contacts",
+        "messages",
+        "jobs",
+        "job_materials",
+        "job_assignments",
+        "material_orders",
+        "job_needs",
+        "crew_members",
+        "activity",
+    ):
+        if name not in _existing_tables(db):
+            tables[name] = []
+            continue
+        rows = db.execute(f"SELECT * FROM {name} ORDER BY id").fetchall()
+        tables[name] = [{key: row[key] for key in row.keys()} for row in rows]
+    return {
+        "exported_at": now_iso(),
+        "business": "Steady Drywall LLC",
+        "warning": (
+            "The Render free Postgres database expires on December 10, 2026. "
+            "Upgrade it before then. This file is a backup of the app data."
+        ),
+        "tables": tables,
+    }
 
 
 def _job_from_invoice(db: Any, invoice: Any) -> dict[str, Any]:

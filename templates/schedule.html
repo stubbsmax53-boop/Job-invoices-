@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Schedule — {{ business_name }}{% endblock %}
+{% block main_class %}wide{% endblock %}
+{% block content %}
+<section class="admin">
+  <div class="page-head">
+    <div>
+      <h1>Schedule</h1>
+      <p class="lede">{{ format_day(week_start) }} – {{ format_day(week_end) }}. Sundays are off. Saturdays are allowed. Avoid 11 AM to 12 PM.</p>
+    </div>
+  </div>
+  <nav class="filters" aria-label="Week">
+    <a href="{{ url_for('schedule_page', start=previous) }}">Previous week</a>
+    <a href="{{ url_for('schedule_page') }}">This week</a>
+    <a href="{{ url_for('schedule_page', start=nxt) }}">Next week</a>
+  </nav>
+
+  <div class="message-list">
+    {% for day in days %}
+    <article class="message-card{% if day.sunday %} sunday{% endif %}">
+      <header>
+        <span class="sender">{{ day.weekday }}</span>
+        <time>{{ format_day(day.date) }}</time>
+        {% if day.sunday %}<span class="msg-status msg-needs_review">No jobs on Sundays</span>{% endif %}
+        {% if day.saturday %}<span class="msg-status msg-created">Saturday is fine</span>{% endif %}
+      </header>
+      {% if day.jobs %}
+        {% for item in day.jobs %}
+        <p>
+          <a href="{{ url_for('job_detail', job_id=item.job.id) }}">{{ item.job.customer }} — {{ item.job.job_name }}</a>
+          <span class="hint">{{ item.job.street_address }}{% if item.job.town %}, {{ item.job.town }}{% endif %}{% if item.job.appointment_time %} · {{ item.job.appointment_time }}{% endif %}</span>
+        </p>
+        {% for note in item.warnings %}
+        <p class="error">{{ note }}</p>
+        {% endfor %}
+        {% endfor %}
+      {% elif day.sunday %}
+      <p class="hint">Keep this day clear.</p>
+      {% else %}
+      <p class="hint">Nothing scheduled.</p>
+      {% endif %}
+    </article>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}

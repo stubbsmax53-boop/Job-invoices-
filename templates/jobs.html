@@ -6,7 +6,7 @@
   <div class="page-head">
     <div>
       <h1>Jobs</h1>
-      <p class="lede">One card per job. Crew is whoever you type here. Pay is the job price.</p>
+      <p class="lede">Customer, address, dates, and a price for the job. Open a card to add materials, hours, and crew pay.</p>
     </div>
     <a class="button-link" href="{{ url_for('job_new') }}">New job</a>
   </div>
@@ -53,7 +53,7 @@
         {% if job.crew %}{{ job.crew }} · {% endif %}
         {{ format_day(job.start_date) if job.start_date else "Start open" }}
         → {{ format_day(job.target_finish) if job.target_finish else "Finish open" }}
-        · {{ format_money(job.amount) }}
+        · Labor {{ format_money(labor_amount(job)) }}
       </p>
       <form method="post" action="{{ url_for('job_status', job_id=job.id) }}" class="inline-form">
         <input type="hidden" name="next" value="{{ request.full_path }}">

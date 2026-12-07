@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}{{ business_name }}{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script src="{{ url_for('static', filename='costing.js') }}" defer></script>
   <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
   <link rel="icon" href="{{ url_for('static', filename='icon.png') }}">
   <link rel="apple-touch-icon" href="{{ url_for('static', filename='icon.png') }}">
@@ -15,14 +16,17 @@
 <body>
   <header class="site-header no-print">
     <a class="brand" href="{% if show_private_nav %}{{ url_for('dashboard') }}{% else %}{{ url_for('intake') }}{% endif %}">{{ business_name }}</a>
-    <nav>
+    <nav class="top-nav">
       <a href="{{ url_for('dashboard') }}">Home</a>
-      <a href="{{ url_for('activity_page') }}">Inbox{% if show_private_nav %} <span class="badge{% if not unreviewed_count %} zero{% endif %}">{{ unreviewed_count }}</span>{% endif %}</a>
       <a href="{{ url_for('jobs_board') }}">Jobs</a>
+      <a href="{{ url_for('schedule_page') }}">Schedule</a>
+      <a href="{% if show_private_nav %}{{ url_for('intake_queue') }}{% else %}{{ url_for('intake') }}{% endif %}">Intake</a>
+      <a href="{{ url_for('activity_page') }}">Inbox{% if show_private_nav %} <span class="badge{% if not unreviewed_count %} zero{% endif %}">{{ unreviewed_count }}</span>{% endif %}</a>
       <a href="{{ url_for('logistics_page') }}">Logistics</a>
+      <a href="{{ url_for('crew_page') }}">Crew</a>
       <a href="{{ url_for('messages_page') }}">Messages</a>
-      <a href="{{ url_for('intake') }}">Intake</a>
       <a href="{{ url_for('admin') }}">Invoices</a>
+      <a href="{{ url_for('assistant_page') }}">Assistant</a>
     </nav>
   </header>
   <main class="{% block main_class %}{% endblock %}">
@@ -37,5 +41,14 @@
     {% endwith %}
     {% block content %}{% endblock %}
   </main>
+  {% if show_private_nav %}
+  <nav class="bottom-nav no-print" aria-label="Main">
+    <a href="{{ url_for('jobs_board') }}">Jobs</a>
+    <a href="{{ url_for('schedule_page') }}">Schedule</a>
+    <a href="{{ url_for('intake_queue') }}">Intake</a>
+    <a href="{{ url_for('activity_page') }}">Inbox</a>
+    <a href="{{ url_for('admin') }}">Invoices</a>
+  </nav>
+  {% endif %}
 </body>
 </html>

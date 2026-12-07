@@ -1,5 +1,5 @@
-<label for="customer">Customer / GC</label>
-<input id="customer" name="customer" type="text" required list="customer-list" value="{{ values.customer }}" maxlength="160" placeholder="Five Valleys, Bushco, MJL, IJD, All Tucker">
+<label for="customer">Customer</label>
+<input id="customer" name="customer" type="text" required list="customer-list" value="{{ values.customer }}" maxlength="160" placeholder="Name or GC">
 <datalist id="customer-list">
   {% for name in customers %}
   <option value="{{ name }}"></option>
@@ -7,11 +7,15 @@
 </datalist>
 {% if errors.customer %}<p class="error">{{ errors.customer }}</p>{% endif %}
 
+<label for="customer_phone">Customer phone</label>
+<input id="customer_phone" name="customer_phone" type="tel" inputmode="tel" value="{{ values.customer_phone }}" maxlength="40" placeholder="(406) 555-0100">
+{% if errors.customer_phone %}<p class="error">{{ errors.customer_phone }}</p>{% endif %}
+
 <label for="job_name">Job name</label>
-<input id="job_name" name="job_name" type="text" required value="{{ values.job_name }}" maxlength="200" placeholder="Lolo hang">
+<input id="job_name" name="job_name" type="text" required value="{{ values.job_name }}" maxlength="200" placeholder="Cherry St hang">
 {% if errors.job_name %}<p class="error">{{ errors.job_name }}</p>{% endif %}
 
-<label for="street_address">Street address</label>
+<label for="street_address">Job address</label>
 <input id="street_address" name="street_address" type="text" required value="{{ values.street_address }}" maxlength="300" placeholder="120 Ridge Rd" autocomplete="street-address">
 {% if errors.street_address %}<p class="error">{{ errors.street_address }}</p>{% endif %}
 
@@ -27,23 +31,87 @@
 </select>
 {% if errors.status %}<p class="error">{{ errors.status }}</p>{% endif %}
 
-<label for="crew">Crew</label>
+<label for="crew">Crew on this job</label>
 <input id="crew" name="crew" type="text" value="{{ values.crew }}" maxlength="300" placeholder="Jordan, Sam">
-<p class="hint">Type the crew for this job. The list below is only a reminder.</p>
+<p class="hint">Type who worked it. Pay for each person is saved separately, as a price for this job.</p>
 {% if errors.crew %}<p class="error">{{ errors.crew }}</p>{% endif %}
 
 <label for="start_date">Start date</label>
 <input id="start_date" name="start_date" type="date" value="{{ values.start_date }}">
+<p class="hint">Sundays are off. You'll get a warning, and the job still saves. Saturdays are fine.</p>
 {% if errors.start_date %}<p class="error">{{ errors.start_date }}</p>{% endif %}
 
-<label for="target_finish">Target finish</label>
+<label for="target_finish">Finish date</label>
 <input id="target_finish" name="target_finish" type="date" value="{{ values.target_finish }}">
 {% if errors.target_finish %}<p class="error">{{ errors.target_finish }}</p>{% endif %}
 
-<label for="amount">Job price (USD)</label>
+<label for="appointment_time">Appointment time</label>
+<input id="appointment_time" name="appointment_time" type="time" value="{{ values.appointment_time }}">
+<p class="hint">Optional, for the schedule only. This is not a clock-in. Avoid 11 AM to 12 PM.</p>
+{% if errors.appointment_time %}<p class="error">{{ errors.appointment_time }}</p>{% endif %}
+
+<h2>Labor</h2>
+<p class="hint">The crew is paid per job, not by the hour. The price below is what the customer is charged for labor. Hours are a rough count and are not used as a time clock.</p>
+<fieldset class="choice">
+  <legend>How to charge labor</legend>
+  {% for key, label in labor_modes %}
+  <label class="check">
+    <input type="radio" name="labor_mode" value="{{ key }}" {% if values.labor_mode == key %}checked{% endif %}>
+    {{ label }}
+  </label>
+  {% endfor %}
+</fieldset>
+{% if errors.labor_mode %}<p class="error">{{ errors.labor_mode }}</p>{% endif %}
+
+<label for="amount">Labor price for the job (USD)</label>
 <input id="amount" name="amount" type="text" inputmode="decimal" value="{{ values.amount }}" placeholder="4200.00">
-<p class="hint">Crew is paid this price for the job.</p>
+<p class="hint">Used when labor is a flat price. This is the usual way Max bills.</p>
 {% if errors.amount %}<p class="error">{{ errors.amount }}</p>{% endif %}
+
+<label for="hours">Rough hours</label>
+<input id="hours" name="hours" type="text" inputmode="decimal" value="{{ values.hours }}" placeholder="6.5">
+<p class="hint">Optional. Leave it blank if you don't need it.</p>
+{% if errors.hours %}<p class="error">{{ errors.hours }}</p>{% endif %}
+
+<label for="labor_rate">Rate (USD per hour)</label>
+<input id="labor_rate" name="labor_rate" type="text" inputmode="decimal" value="{{ values.labor_rate }}" placeholder="45.00">
+<p class="hint">Used only when you choose Hours × rate for the customer invoice. Crew pay is still the amount on each person.</p>
+{% if errors.labor_rate %}<p class="error">{{ errors.labor_rate }}</p>{% endif %}
+
+<label for="tax_percent">Tax %</label>
+<input id="tax_percent" name="tax_percent" type="text" inputmode="decimal" value="{{ values.tax_percent }}" placeholder="0">
+<p class="hint">Optional. Leave blank for no tax.</p>
+{% if errors.tax_percent %}<p class="error">{{ errors.tax_percent }}</p>{% endif %}
+
+<h2>Materials</h2>
+<p class="hint">Clear a description and save to remove that line. Totals update as you type.</p>
+{% for row in material_rows %}
+<div class="material-row">
+  <label>Description
+    <input name="material_description" type="text" maxlength="200" value="{{ row.description }}" placeholder="1/2 in board">
+  </label>
+  <label>Qty
+    <input name="material_qty" type="text" inputmode="decimal" value="{{ row.qty }}" placeholder="40">
+  </label>
+  <label>Unit
+    <input name="material_unit" type="text" maxlength="40" value="{{ row.unit }}" placeholder="sheet">
+  </label>
+  <label>Unit cost
+    <input name="material_unit_cost" type="text" inputmode="decimal" value="{{ row.unit_cost }}" placeholder="12.50">
+  </label>
+  <p class="line-total">{{ format_money(row.line_total) if row.line_total else "—" }}</p>
+</div>
+{% endfor %}
+{% for key, message in errors.items() %}
+  {% if key.startswith('material_') %}<p class="error">{{ message }}</p>{% endif %}
+{% endfor %}
+
+<div class="totals" aria-live="polite">
+  <p><span>Materials</span> <strong data-total="materials">{{ format_money(totals.materials_subtotal) if totals else "—" }}</strong></p>
+  <p><span>Labor</span> <strong data-total="labor">{{ format_money(totals.labor) if totals else "—" }}</strong></p>
+  <p><span>Tax</span> <strong data-total="tax">{{ format_money(totals.tax) if totals else "—" }}</strong></p>
+  <p class="grand"><span>Total</span> <strong data-total="grand">{{ format_money(totals.grand) if totals else "—" }}</strong></p>
+</div>
 
 <label for="notes">Notes</label>
 <textarea id="notes" name="notes" rows="4">{{ values.notes }}</textarea>

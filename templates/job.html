@@ -10,12 +10,19 @@
   </header>
   <h1>{{ job.job_name }}</h1>
   <p>{{ job.street_address }}{% if job.town %}, {{ job.town }}{% endif %}</p>
+  {% if job.customer_phone %}<p><a href="tel:{{ job.customer_phone }}">{{ format_phone(job.customer_phone) }}</a></p>{% endif %}
   <p class="hint">
     {% if job.crew %}{{ job.crew }} · {% else %}Crew not set · {% endif %}
     {{ format_day(job.start_date) if job.start_date else "Start open" }}
     → {{ format_day(job.target_finish) if job.target_finish else "Finish open" }}
-    · {{ format_money(job.amount) }}
+    {% if job.appointment_time %} · {{ job.appointment_time }}{% endif %}
+    {% if job.hours %} · {{ job.hours }} h{% endif %}
+    · Labor {{ format_money(totals.labor) }}
+    · Total {{ format_money(totals.grand) }}
   </p>
+  {% for note in warnings %}
+  <p class="error">{{ note }}</p>
+  {% endfor %}
   {% if job.notes %}<p class="preserve">{{ job.notes }}</p>{% endif %}
   <form method="post" action="{{ url_for('job_status', job_id=job.id) }}" class="inline-form">
     <label for="quick-status">Status</label>
@@ -28,10 +35,10 @@
   </form>
 </section>
 
-<details class="card fold">
+<details class="card fold" open>
   <summary>Edit job</summary>
   {% if errors.form %}<p class="error">{{ errors.form }}</p>{% endif %}
-  <form method="post" action="{{ url_for('job_detail', job_id=job.id) }}">
+  <form method="post" class="costing-form" action="{{ url_for('job_detail', job_id=job.id) }}">
     {% include "_job_fields.html" %}
     <button type="submit">Save job</button>
   </form>
@@ -62,7 +69,50 @@
 </details>
 
 <section class="card">
-  <h2>Materials</h2>
+  <h2>Crew pay for this job</h2>
+  <p class="hint">Each person is paid a price for this job. Hours are not used to figure pay.</p>
+  {% if assignments %}
+  <div class="message-list">
+    {% for row in assignments %}
+    <article class="message-card">
+      <p class="sender">{{ row.crew_name }}{% if row.crew_phone %} · {{ format_phone(row.crew_phone) }}{% endif %}</p>
+      <form method="post" action="{{ url_for('assignment_update', assignment_id=row.id) }}" class="stack-form">
+        <input type="hidden" name="next" value="{{ url_for('job_detail', job_id=job.id) }}">
+        <label for="owed-{{ row.id }}">Owed</label>
+        <input id="owed-{{ row.id }}" name="pay_owed" type="text" inputmode="decimal" value="{{ row.pay_owed or '' }}" placeholder="0.00">
+        <label for="paid-{{ row.id }}">Paid</label>
+        <input id="paid-{{ row.id }}" name="pay_paid" type="text" inputmode="decimal" value="{{ row.pay_paid or '' }}" placeholder="0.00">
+        <button type="submit">Save pay</button>
+      </form>
+      <form method="post" action="{{ url_for('assignment_update', assignment_id=row.id) }}">
+        <input type="hidden" name="action" value="delete">
+        <button type="submit" class="secondary">Remove</button>
+      </form>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="empty">Nobody is assigned yet.</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('job_assign', job_id=job.id) }}" class="stack-form">
+    <label for="assign_member">Add someone</label>
+    <select id="assign_member" name="crew_member_id">
+      <option value="">Choose</option>
+      {% for person in roster %}
+      <option value="{{ person.id }}">{{ person.name }}</option>
+      {% endfor %}
+    </select>
+    <label for="assign_owed">Owed for this job</label>
+    <input id="assign_owed" name="pay_owed" type="text" inputmode="decimal" placeholder="400.00">
+    <label for="assign_paid">Already paid</label>
+    <input id="assign_paid" name="pay_paid" type="text" inputmode="decimal" placeholder="0.00">
+    <button type="submit">Save crew pay</button>
+  </form>
+  <p class="hint"><a href="{{ url_for('crew_page') }}">Crew list</a></p>
+</section>
+
+<section class="card">
+  <h2>Orders and deliveries</h2>
   {% if orders %}
   <div class="message-list">
     {% for order in orders %}
@@ -191,8 +241,9 @@
   <p class="empty">No invoice linked yet.</p>
   {% endif %}
   <form method="post" action="{{ url_for('job_create_invoice', job_id=job.id) }}">
-    <button type="submit">Open an invoice for this job</button>
+    <button type="submit">Generate invoice</button>
   </form>
+  <p class="hint">The invoice uses the materials, labor, tax, and total saved on this job. Crew pay stays off the customer invoice.</p>
   <form method="post" action="{{ url_for('job_attach_invoice', job_id=job.id) }}">
     <label for="invoice_id">Link an existing invoice</label>
     <div class="amount-row">

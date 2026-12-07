@@ -7,7 +7,7 @@
   <h1>New job</h1>
   <p class="lede">Customer, street, and a price for the job. Crew is a name you set yourself.</p>
   {% if errors.form %}<p class="error">{{ errors.form }}</p>{% endif %}
-  <form method="post" action="{{ url_for('job_new') }}">
+  <form method="post" class="costing-form" action="{{ url_for('job_new') }}">
     {% include "_job_fields.html" %}
     {% if match %}
     <p class="hint"><a href="{{ url_for('job_detail', job_id=match.id) }}">Open {{ match.customer }} — {{ match.job_name }}</a></p>
@@ -38,11 +38,11 @@
   {% endif %}
   <form method="post" action="{{ url_for('crew_add') }}">
     <input type="hidden" name="next" value="{{ url_for('job_new') }}">
-    <label for="crew_name">Add a name</label>
-    <div class="amount-row">
-      <input id="crew_name" name="name" type="text" maxlength="80" placeholder="Jordan">
-      <button type="submit">Add</button>
-    </div>
+    <label for="crew_name">Name</label>
+    <input id="crew_name" name="name" type="text" maxlength="80" placeholder="Jordan">
+    <label for="crew_phone">Phone</label>
+    <input id="crew_phone" name="phone" type="tel" inputmode="tel" maxlength="40" placeholder="(406) 555-0100">
+    <button type="submit">Add</button>
   </form>
 </section>
 {% endblock %}

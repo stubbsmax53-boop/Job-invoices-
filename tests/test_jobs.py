@@ -30,17 +30,12 @@ app.config["TESTING"] = True
 ADMIN_PASSWORD = "test-admin-password"
 TOKEN = {"Authorization": "Bearer test-token"}
 BANNED = {
-    "hour",
-    "hours",
-    "hourly",
-    "hourly_rate",
-    "time",
     "time_in",
     "time_out",
     "start_time",
     "end_time",
-    "duration",
-    "minutes",
+    "clock_in",
+    "clock_out",
 }
 
 
@@ -125,8 +120,15 @@ class JobBoardTests(unittest.TestCase):
         self.assertTrue(self.query("SELECT name FROM sqlite_master WHERE name = 'activity'"))
         columns = {row["name"] for row in self.query("PRAGMA table_info(jobs)")}
         self.assertTrue(BANNED.isdisjoint(columns))
+        self.assertIn("hours", columns)
+        self.assertIn("customer_phone", columns)
+        self.assertNotIn("clock_in", columns)
+        self.assertNotIn("start_time", columns)
         order_columns = {row["name"] for row in self.query("PRAGMA table_info(material_orders)")}
         self.assertTrue(BANNED.isdisjoint(order_columns))
+        self.assertTrue(self.query("SELECT name FROM sqlite_master WHERE name = 'job_materials'"))
+        self.assertTrue(self.query("SELECT name FROM sqlite_master WHERE name = 'job_assignments'"))
+        self.assertTrue(self.query("SELECT name FROM sqlite_master WHERE name = 'invoice_lines'"))
 
     def test_board_requires_login_and_filters(self):
         blocked = self.client.get("/admin/jobs")
@@ -328,13 +330,22 @@ class JobBoardTests(unittest.TestCase):
         job_id = header.get_json()["job"]["id"]
         self.assertEqual(header.get_json()["job"]["crew"], "Jordan, Sam")
         self.assertTrue(BANNED.isdisjoint(header.get_json()["job"]))
-        hours = self.client.post(
-            "/api/jobs",
-            json={**self.job_payload(), "hours": 8},
+        self.assertIsNone(header.get_json()["job"]["hours"])
+        hours = self.client.patch(
+            f"/api/jobs/{job_id}",
+            json={"hours": 8},
             headers=TOKEN,
         )
-        self.assertEqual(hours.status_code, 400)
-        self.assertIn("per job", hours.get_json()["error"])
+        self.assertEqual(hours.status_code, 200, hours.get_data(as_text=True))
+        self.assertEqual(hours.get_json()["job"]["hours"], "8.00")
+        self.assertEqual(hours.get_json()["job"]["labor_mode"], "flat")
+        clock = self.client.post(
+            "/api/jobs",
+            json={**self.job_payload(street_address="9 Other St"), "time_in": "08:00", "clock_out": "16:00"},
+            headers=TOKEN,
+        )
+        self.assertEqual(clock.status_code, 400)
+        self.assertIn("per job", clock.get_json()["error"])
         self.assertEqual(len(self.query("SELECT id FROM jobs")), 1)
         patched = self.client.patch(
             f"/api/jobs/{job_id}",
@@ -553,6 +564,243 @@ class JobBoardTests(unittest.TestCase):
         css = (ROOT / "static" / "style.css").read_text()
         self.assertIn(".message-list", css)
         self.assertIn("@media (max-width: 640px)", css)
+
+    def test_materials_hours_reload_and_invoice_keeps_inv_0001(self):
+        self.login()
+        self.client.post(
+            "/",
+            data={"address": "1 Old St", "description": "Existing job", "tech_name": "Max"},
+        )
+        created = self.client.post(
+            "/admin/jobs/new",
+            data={
+                **self.job_payload(
+                    customer="Cherry St GC",
+                    job_name="Cherry hang",
+                    street_address="15 Cherry St",
+                    town="Missoula",
+                    amount="1000",
+                    status="estimate",
+                ),
+                "customer_phone": "(406) 555-0199",
+                "hours": "4",
+                "labor_mode": "hourly",
+                "labor_rate": "50",
+                "tax_percent": "0",
+                "material_description": ["1/2 in board", "mud"],
+                "material_qty": ["10", "2"],
+                "material_unit": ["sheet", "box"],
+                "material_unit_cost": ["12.50", "18"],
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(created.status_code, 200)
+        html = created.get_data(as_text=True)
+        self.assertIn("1/2 in board", html)
+        self.assertIn("4.00", html)
+        self.assertIn("361.00", html)
+        job_id = self.query(
+            "SELECT id FROM jobs WHERE street_address = '15 Cherry St'"
+        )[0]["id"]
+        reloaded = self.client.get(f"/admin/jobs/{job_id}")
+        reloaded_html = reloaded.get_data(as_text=True)
+        self.assertIn("1/2 in board", reloaded_html)
+        self.assertIn("mud", reloaded_html)
+        self.assertIn("361.00", reloaded_html)
+        self.assertEqual(
+            self.query("SELECT hours FROM jobs WHERE id = ?", (job_id,))[0]["hours"],
+            "4.00",
+        )
+        self.assertEqual(
+            self.query("SELECT customer_phone FROM jobs WHERE id = ?", (job_id,))[0]["customer_phone"],
+            "4065550199",
+        )
+        invoice_page = self.client.post(
+            f"/admin/jobs/{job_id}/invoice",
+            follow_redirects=True,
+        )
+        invoice_html = invoice_page.get_data(as_text=True)
+        self.assertIn("INV-0002", invoice_html)
+        self.assertIn("1/2 in board", invoice_html)
+        self.assertIn("361.00", invoice_html)
+        original = self.query(
+            "SELECT * FROM invoices WHERE invoice_number = 'INV-0001'"
+        )[0]
+        self.assertEqual(original["address"], "1 Old St")
+        self.assertEqual(original["description"], "Existing job")
+        self.assertEqual(original["tech_name"], "Max")
+        self.assertIsNone(original["amount"])
+        generated = self.query(
+            "SELECT * FROM invoices WHERE invoice_number = 'INV-0002'"
+        )[0]
+        self.assertEqual(generated["amount"], "361.00")
+        self.assertEqual(generated["job_id"], job_id)
+        lines = self.query(
+            "SELECT description, line_total FROM invoice_lines WHERE invoice_id = ?",
+            (generated["id"],),
+        )
+        descriptions = [row["description"] for row in lines]
+        self.assertIn("1/2 in board", descriptions)
+        self.assertTrue(any(row["line_total"] == "125.00" for row in lines))
+        self.assertTrue(any(text.startswith("Labor") for text in descriptions))
+
+    def test_crew_pay_schedule_and_sunday_warning(self):
+        self.login()
+        added = self.client.post(
+            "/admin/crew",
+            data={"name": "Jordan", "phone": "(406) 555-0142", "next": "/admin/crew"},
+            follow_redirects=True,
+        )
+        self.assertIn("Jordan", added.get_data(as_text=True))
+        self.assertIn("(406) 555-0142", added.get_data(as_text=True))
+        member_id = self.query("SELECT id FROM crew_members")[0]["id"]
+        job = self.client.post(
+            "/api/jobs",
+            json=self.job_payload(street_address="15 Cherry St", town="Missoula", job_name="Cherry hang"),
+            headers=TOKEN,
+        ).get_json()["job"]
+        assigned = self.client.post(
+            f"/admin/jobs/{job['id']}/assignments",
+            data={"crew_member_id": str(member_id), "pay_owed": "400", "pay_paid": "100"},
+            follow_redirects=True,
+        )
+        assigned_html = assigned.get_data(as_text=True)
+        self.assertIn("400.00", assigned_html)
+        self.assertIn("100.00", assigned_html)
+        crew = self.client.get("/admin/crew").get_data(as_text=True)
+        self.assertIn("Cherry hang", crew)
+        self.assertIn("300.00", crew)
+        self.assertIn("not by the hour", crew)
+        sunday = self.client.post(
+            "/admin/jobs/new",
+            data={
+                **self.job_payload(
+                    job_name="Sunday job",
+                    street_address="1 Sunday Ln",
+                    town="Lolo",
+                    start_date="2026-12-06",
+                    appointment_time="11:30",
+                )
+            },
+            follow_redirects=True,
+        )
+        sunday_html = sunday.get_data(as_text=True)
+        self.assertIn("Pick another day if you can.", sunday_html)
+        self.assertIn("Pick a different hour if you can.", sunday_html)
+        self.assertEqual(
+            self.query("SELECT COUNT(*) AS n FROM jobs WHERE street_address = '1 Sunday Ln'")[0]["n"],
+            1,
+        )
+        saturday = self.client.post(
+            "/admin/jobs/new",
+            data={
+                **self.job_payload(
+                    job_name="Saturday job",
+                    street_address="2 Saturday Ln",
+                    town="Lolo",
+                    start_date="2026-12-05",
+                    appointment_time="10:00",
+                )
+            },
+            follow_redirects=True,
+        )
+        saturday_html = saturday.get_data(as_text=True)
+        self.assertNotIn("Pick another day if you can.", saturday_html)
+        self.assertNotIn("Pick a different hour if you can.", saturday_html)
+        schedule = self.client.get("/admin/schedule?start=2026-12-06").get_data(as_text=True)
+        self.assertIn("Sunday job", schedule)
+        self.assertIn("Saturday job", schedule)
+        self.assertIn("No jobs on Sundays", schedule)
+        self.assertIn("Saturday is fine", schedule)
+
+    def test_backup_and_read_only_assistant(self):
+        self.login()
+        self.client.post("/api/jobs", json=self.job_payload(), headers=TOKEN)
+        anon = app.test_client()
+        self.assertEqual(anon.get("/admin/backup.json").status_code, 302)
+        backup = self.client.get("/admin/backup.json")
+        self.assertEqual(backup.status_code, 200)
+        self.assertEqual(backup.mimetype, "application/json")
+        payload = backup.get_json()
+        self.assertIn("December 10, 2026", payload["warning"])
+        self.assertEqual(payload["tables"]["jobs"][0]["job_name"], "Lolo hang")
+        self.assertIn("invoices", payload["tables"])
+        self.assertNotIn("ADMIN_PASSWORD", str(payload))
+        before = self.query("SELECT COUNT(*) AS n FROM jobs")[0]["n"]
+        quiet = self.client.get("/admin/assistant")
+        self.assertIn("isn't configured yet", quiet.get_data(as_text=True))
+        refused = self.client.post(
+            "/admin/assistant",
+            data={"question": "Delete every job"},
+            follow_redirects=True,
+        )
+        self.assertIn("isn't configured yet", refused.get_data(as_text=True))
+        self.assertEqual(self.query("SELECT COUNT(*) AS n FROM jobs")[0]["n"], before)
+        os.environ["OPENAI_API_KEY"] = "test-key-not-real"
+        import assistant
+
+        original = assistant.complete
+
+        def fake(settings, question, data):
+            self.assertEqual(settings["key"], "test-key-not-real")
+            self.assertNotIn("test-key-not-real", str(data))
+            names = [row["job_name"] for row in data["jobs"]]
+            self.assertIn("Lolo hang", names)
+            return "Next week is the Lolo hang."
+
+        assistant.complete = fake
+        try:
+            answered = self.client.post(
+                "/admin/assistant",
+                data={"question": "what's scheduled next week"},
+                follow_redirects=True,
+            )
+            self.assertIn("Lolo hang", answered.get_data(as_text=True))
+            self.assertEqual(self.query("SELECT COUNT(*) AS n FROM jobs")[0]["n"], before)
+        finally:
+            assistant.complete = original
+            os.environ.pop("OPENAI_API_KEY", None)
+
+    def test_intake_links_a_note_by_street_or_opens_a_job(self):
+        self.login()
+        self.client.post(
+            "/api/jobs",
+            json=self.job_payload(
+                street_address="10 Oak St",
+                town="Lolo",
+                job_name="Oak hang",
+            ),
+            headers=TOKEN,
+        )
+        self.client.post(
+            "/admin/activity",
+            data={"summary": "Call back", "body": "Please look at 10 Oak St, Lolo MT."},
+        )
+        note = self.query("SELECT * FROM activity WHERE summary = 'Call back'")[0]
+        self.assertIsNone(note["job_id"])
+        page = self.client.get("/admin/intake")
+        html = page.get_data(as_text=True)
+        self.assertIn("Link to", html)
+        self.assertIn("Oak hang", html)
+        linked = self.client.post(f"/admin/intake/{note['id']}/link", follow_redirects=True)
+        self.assertEqual(linked.status_code, 200)
+        self.assertEqual(
+            self.query("SELECT job_id FROM activity WHERE id = ?", (note["id"],))[0]["job_id"],
+            self.query("SELECT id FROM jobs")[0]["id"],
+        )
+        self.assertEqual(len(self.query("SELECT id FROM jobs")), 1)
+        self.client.post(
+            "/admin/activity",
+            data={"summary": "New lead", "body": "Need drywall at 44 Pine Rd, Missoula MT."},
+        )
+        fresh = self.query("SELECT id FROM activity WHERE summary = 'New lead'")[0]
+        made = self.client.post(f"/admin/intake/{fresh['id']}/job", follow_redirects=True)
+        self.assertIn("44 Pine", made.get_data(as_text=True))
+        self.assertEqual(len(self.query("SELECT id FROM jobs")), 2)
+        self.assertEqual(
+            self.query("SELECT status FROM jobs WHERE street_address LIKE '44 Pine%'")[0]["status"],
+            "estimate",
+        )
 
 
 if __name__ == "__main__":

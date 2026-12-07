@@ -346,6 +346,15 @@ def format_local(value: str, fmt: str = "%b %d, %Y") -> str:
     return dt.astimezone(LOCAL_TZ).strftime(fmt)
 
 
+def format_qty(value: str | None) -> str:
+    if value in (None, ""):
+        return "—"
+    text = str(value)
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
 def format_money(amount: str | None) -> str:
     if amount in (None, ""):
         return "—"
@@ -384,6 +393,20 @@ def settle_message(message_id: int | None, invoice_id: int | None) -> None:
     if not message_id and not invoice_id:
         return
     jobs.settle_inbound(get_db(), message_id=message_id, invoice_id=invoice_id)
+
+
+def ingest_from_request(*, source: str, sender: str, raw_text: str, subject: str = ""):
+    """Save a pasted or inbound request and attach it to the inbox."""
+    result = ingest_inbound(
+        get_db(),
+        create_invoice,
+        source=source,
+        sender=sender,
+        raw_text=raw_text,
+        subject=subject,
+    )
+    settle_message(result.message_id, result.invoice_id)
+    return result
 
 
 def next_invoice_number(db: Database) -> str:
@@ -465,6 +488,8 @@ def inject_globals():
         "admin_protected": bool(app.config["ADMIN_PASSWORD"]),
         "format_local": format_local,
         "format_money": format_money,
+        "format_qty": format_qty,
+        "labor_amount": jobs.labor_amount,
         "format_phone": format_phone,
         "status_label": {"draft": "Draft", "sent": "Sent", "paid": "Paid"},
         "message_source_labels": {
@@ -610,6 +635,7 @@ def invoice_page(invoice_id: int):
         source_message=source_message,
         linked_job=linked_job,
         board_jobs=jobs.list_jobs(db),
+        lines=jobs.list_invoice_lines(db, invoice_id),
     )
 
 
@@ -696,11 +722,13 @@ def export_csv():
 @admin_required
 def invoice_pdf(invoice_id: int):
     invoice = invoice_or_404(invoice_id)
+    db = get_db()
     linked_job = None
     if invoice["job_id"]:
-        linked_job = jobs.get_job(get_db(), int(invoice["job_id"]))
+        linked_job = jobs.get_job(db, int(invoice["job_id"]))
+    lines = jobs.list_invoice_lines(db, invoice_id)
     buf = io.BytesIO()
-    build_pdf(buf, invoice, job=linked_job)
+    build_pdf(buf, invoice, job=linked_job, lines=lines)
     buf.seek(0)
     filename = f"{invoice['invoice_number']}.pdf"
     return Response(
@@ -710,7 +738,7 @@ def invoice_pdf(invoice_id: int):
     )
 
 
-def build_pdf(buf: io.BytesIO, invoice: AttrRow, job: AttrRow | None = None) -> None:
+def build_pdf(buf: io.BytesIO, invoice: AttrRow, job: AttrRow | None = None, lines: list | None = None) -> None:
     name = app.config["BUSINESS_NAME"]
     doc = SimpleDocTemplate(
         buf,
@@ -810,6 +838,38 @@ def build_pdf(buf: io.BytesIO, invoice: AttrRow, job: AttrRow | None = None) -> 
         Paragraph(invoice["description"].replace("\n", "<br/>"), body),
         Paragraph("TECHNICIAN", label),
         Paragraph(invoice["tech_name"], body),
+    ]
+    if lines:
+        story.append(Spacer(1, 8))
+        story.append(Paragraph("MATERIALS AND LABOR", label))
+        data = [[
+            Paragraph("<b>Description</b>", body),
+            Paragraph("<b>Qty</b>", body),
+            Paragraph("<b>Unit</b>", body),
+            Paragraph("<b>Amount</b>", body),
+        ]]
+        for line in lines:
+            data.append([
+                Paragraph(escape(str(line["description"] or "")), body),
+                Paragraph(escape(str(line["qty"] or "")), body),
+                Paragraph(escape(str(line["unit"] or "")), body),
+                Paragraph(format_money(line["line_total"]), body),
+            ])
+        table = Table(data, colWidths=[3.4 * inch, 1.1 * inch, 1.1 * inch, 1.3 * inch])
+        table.setStyle(
+            TableStyle(
+                [
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("TOPPADDING", (0, 0), (-1, -1), 3),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                    ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.HexColor("#dddddd")),
+                ]
+            )
+        )
+        story.append(table)
+    story += [
         Spacer(1, 18),
         Paragraph("AMOUNT DUE", label),
         Paragraph(amount if amount != "—" else "Amount not yet set", amount_style),

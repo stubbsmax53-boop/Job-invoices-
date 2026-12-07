@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Assistant — {{ business_name }}{% endblock %}
+{% block content %}
+<section class="admin">
+  <h1>Assistant</h1>
+  {% if configured %}
+  <p class="lede">Ask in plain words. Answers come from the jobs, materials, schedule, crew pay, and invoices already saved. The assistant cannot change anything{% if provider %} ({{ provider }}){% endif %}.</p>
+  {% else %}
+  <p class="error">AI isn't configured yet.</p>
+  <p class="lede">Set <code>OPENAI_API_KEY</code> or <code>XAI_API_KEY</code> on the server when you want answers here. Leave it unset and this page stays quiet. The rest of the app works either way. Don't put the key in git.</p>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('assistant_page') }}" class="card stack-form">
+    <label for="question">Question</label>
+    <textarea id="question" name="question" rows="3" placeholder="What's scheduled next week?">{{ question }}</textarea>
+    <button type="submit">Ask</button>
+  </form>
+
+  {% if reply %}
+  <article class="message-card">
+    <h2>Answer</h2>
+    <p class="preserve">{{ reply }}</p>
+  </article>
+  {% endif %}
+
+  <h2 class="section-title">Try</h2>
+  <ul class="plain-list">
+    <li>What's scheduled next week?</li>
+    <li>What's owed on Cherry St?</li>
+    <li>What materials do I need Monday?</li>
+  </ul>
+</section>
+{% endblock %}

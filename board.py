@@ -106,13 +106,17 @@ def register_board(app) -> None:
         errors: dict[str, str] = {}
         values = jobs.blank_job_form()
         match = None
+        material_rows = jobs.blank_material_rows(3)
         if request.method == "POST":
             blocked = _time_error(_payload())
             if blocked:
                 errors["form"] = blocked[0].get_json()["error"]
             values = {key: request.form.get(key, "") for key in jobs.JOB_FIELDS}
             clean, field_errors = jobs.validate_job(values)
+            lines, material_errors = jobs.materials_from_form(request.form)
             errors.update(field_errors)
+            errors.update(material_errors)
+            material_rows = jobs.submitted_material_rows(request.form)
             if not errors:
                 matched = jobs.find_job_by_address(
                     db, jobs.joined_address(clean["street_address"], clean["town"])
@@ -125,6 +129,9 @@ def register_board(app) -> None:
                     match = matched
                 else:
                     job_id = jobs.create_job(db, clean)
+                    jobs.replace_materials(db, job_id, lines)
+                    for note in jobs.schedule_warnings(clean["start_date"], clean["appointment_time"]):
+                        flash(note, "warn")
                     flash("Job saved.", "ok")
                     return redirect(url_for("job_detail", job_id=job_id))
         return render_template(
@@ -135,6 +142,9 @@ def register_board(app) -> None:
             customers=jobs.customer_choices(db),
             roster=jobs.list_crew(db),
             statuses=jobs.JOB_STATUSES,
+            labor_modes=jobs.LABOR_MODES,
+            material_rows=material_rows,
+            totals=None,
         )
 
     @app.route("/admin/jobs/<int:job_id>", methods=["GET", "POST"])
@@ -146,24 +156,33 @@ def register_board(app) -> None:
             abort(404)
         errors: dict[str, str] = {}
         values = jobs.job_form_values(job)
+        material_rows = jobs.material_form_rows(jobs.list_materials(db, job_id), blanks=2)
         if request.method == "POST":
             blocked = _time_error(_payload())
             if blocked:
                 errors["form"] = blocked[0].get_json()["error"]
             values = {key: request.form.get(key, "") for key in jobs.JOB_FIELDS}
             clean, field_errors = jobs.validate_job(values)
+            lines, material_errors = jobs.materials_from_form(request.form)
             errors.update(field_errors)
+            errors.update(material_errors)
+            material_rows = jobs.submitted_material_rows(request.form)
             if not errors:
                 jobs.update_job(db, job_id, clean)
+                jobs.replace_materials(db, job_id, lines)
+                for note in jobs.schedule_warnings(clean["start_date"], clean["appointment_time"]):
+                    flash(note, "warn")
                 flash("Job saved.", "ok")
                 return redirect(url_for("job_detail", job_id=job_id))
             job = jobs.get_job(db, job_id)
+        saved = jobs.get_job(db, job_id) or job
         return render_template(
             "job.html",
-            job=job,
+            job=saved,
             values=values,
             errors=errors,
             statuses=jobs.JOB_STATUSES,
+            labor_modes=jobs.LABOR_MODES,
             order_statuses=jobs.ORDER_STATUSES,
             need_kinds=jobs.NEED_KINDS,
             need_statuses=jobs.NEED_STATUSES,
@@ -174,6 +193,10 @@ def register_board(app) -> None:
             invoices=jobs.list_invoices_for_job(db, job_id),
             messages=jobs.list_messages_for_job(db, job_id),
             activity=jobs.list_activity(db, job_id=job_id, limit=30),
+            material_rows=material_rows,
+            totals=jobs.costing_totals(values if errors else saved, material_rows if errors else jobs.list_materials(db, job_id)),
+            assignments=jobs.list_assignments(db, job_id=job_id),
+            warnings=jobs.schedule_warnings(saved["start_date"], saved["appointment_time"]),
             all_invoices=_db().execute(
                 "SELECT id, invoice_number, address, job_id, status FROM invoices ORDER BY id DESC"
             ).fetchall(),
@@ -186,7 +209,7 @@ def register_board(app) -> None:
         if jobs.set_job_status(_db(), job_id, status) is None:
             if jobs.get_job(_db(), job_id) is None:
                 abort(404)
-            flash("Choose a status from Lead through Paid.", "error")
+            flash("Choose a status from Estimate through Paid.", "error")
         else:
             flash("Status saved.", "ok")
         return redirect(_safe_next(request.form.get("next"), url_for("job_detail", job_id=job_id)))
@@ -276,13 +299,13 @@ def register_board(app) -> None:
                 "job_id": int(job["id"]),
             },
         )
-        if job["amount"]:
-            db.execute(
-                "UPDATE invoices SET amount = ?, updated_at = ? WHERE id = ?",
-                (job["amount"], app_module.now_iso(), invoice_id),
-            )
-            db.commit()
-        flash("Invoice opened for this job.", "ok")
+        totals = jobs.costing_for_job(db, job)
+        db.execute(
+            "UPDATE invoices SET amount = ?, updated_at = ? WHERE id = ?",
+            (totals["grand"], app_module.now_iso(), invoice_id),
+        )
+        jobs.replace_invoice_lines(db, invoice_id, jobs.invoice_lines_for_job(db, job))
+        flash("Invoice generated for this job.", "ok")
         return redirect(url_for("invoice_page", invoice_id=invoice_id))
 
     @app.route("/admin/jobs/<int:job_id>/attach-invoice", methods=["POST"])
@@ -328,7 +351,11 @@ def register_board(app) -> None:
     @app.route("/admin/crew", methods=["POST"])
     @app_module.admin_required
     def crew_add():
-        error = jobs.add_crew_member(_db(), request.form.get("name") or "")
+        error = jobs.add_crew_member(
+            _db(),
+            request.form.get("name") or "",
+            request.form.get("phone") or "",
+        )
         if error:
             flash(error, "error")
         else:
@@ -347,20 +374,55 @@ def register_board(app) -> None:
     def logistics_page():
         return render_template("logistics.html", items=jobs.logistics_items(_db()))
 
-    @app.route("/admin/activity")
+    @app.route("/admin/activity", methods=["GET", "POST"])
     @app_module.admin_required
     def activity_page():
+        db = _db()
+        if request.method == "POST":
+            summary = (request.form.get("summary") or "").strip()
+            if not summary:
+                flash("Write a short note first.", "error")
+                return redirect(url_for("activity_page"))
+            job_id = _int_arg(request.form.get("job_id"))
+            crew_id = _int_arg(request.form.get("crew_member_id"))
+            if request.form.get("job_id") and (job_id is None or jobs.get_job(db, job_id) is None):
+                flash("That job is not on the board.", "error")
+                return redirect(url_for("activity_page"))
+            if request.form.get("crew_member_id") and (
+                crew_id is None or jobs.get_crew_member(db, crew_id) is None
+            ):
+                flash("That person is not on the crew list.", "error")
+                return redirect(url_for("activity_page"))
+            address = ""
+            if job_id:
+                job = jobs.get_job(db, job_id)
+                address = jobs.joined_address(job["street_address"], job["town"])
+            jobs.record_activity(
+                db,
+                source="note",
+                sender="Max",
+                summary=summary[:500],
+                body=(request.form.get("body") or "").strip(),
+                address=address,
+                job_id=job_id,
+                crew_member_id=crew_id,
+            )
+            flash("Note saved in the inbox.", "ok")
+            return redirect(url_for("activity_page"))
         show = (request.args.get("show") or "unreviewed").strip().lower()
         if show not in {"unreviewed", "reviewed", "all"}:
             show = "unreviewed"
         reviewed = {"unreviewed": False, "reviewed": True, "all": None}[show]
-        db = _db()
-        rows = jobs.list_activity(db, reviewed=reviewed, limit=200)
+        crew_id = _int_arg(request.args.get("crew"))
+        rows = jobs.list_activity(db, reviewed=reviewed, crew_member_id=crew_id, limit=200)
         return render_template(
             "activity.html",
             rows=rows,
             show=show,
             unreviewed=jobs.unreviewed_count(db),
+            board_jobs=jobs.list_jobs(db),
+            roster=jobs.list_crew(db),
+            crew_filter=crew_id,
         )
 
     @app.route("/admin/activity/<int:activity_id>/review", methods=["POST"])
@@ -373,7 +435,7 @@ def register_board(app) -> None:
         show = (request.form.get("show") or "unreviewed").strip().lower()
         if show not in {"unreviewed", "reviewed", "all"}:
             show = "unreviewed"
-        return redirect(url_for("activity_page", show=show))
+        return redirect(_safe_next(request.form.get("next"), url_for("activity_page", show=show)))
 
     @app.route("/admin/activity/mark-reviewed", methods=["POST"])
     @app_module.admin_required
@@ -384,6 +446,199 @@ def register_board(app) -> None:
         else:
             flash("Inbox is already reviewed.", "ok")
         return redirect(url_for("activity_page", show="unreviewed"))
+
+    @app.route("/admin/intake", methods=["GET", "POST"])
+    @app_module.admin_required
+    def intake_queue():
+        db = _db()
+        if request.method == "POST":
+            text = request.form.get("text") or ""
+            if not text.strip():
+                flash("Paste a message first.", "error")
+                return redirect(url_for("intake_queue"))
+            result = app_module.ingest_from_request(
+                source="manual",
+                sender=request.form.get("sender") or "",
+                raw_text=text,
+                subject=request.form.get("subject") or "",
+            )
+            if result.status == "created" and result.invoice_number:
+                flash(f"Saved. Invoice {result.invoice_number} is in the list if a street was found.", "ok")
+            elif result.error:
+                flash(result.error, "error")
+            else:
+                flash("Request saved for review.", "ok")
+            return redirect(url_for("intake_queue"))
+        rows = jobs.list_activity(
+            db,
+            reviewed=False,
+            sources=("sms", "email", "api", "manual", "form", "note"),
+            limit=200,
+        )
+        cards = []
+        for row in rows:
+            address = row["address"] or ""
+            if not address:
+                address = jobs.extract_address(f"{row['summary'] or ''}\n{row['body'] or ''}") or ""
+            match = jobs.find_job_by_address(db, address) if address else None
+            cards.append({"row": row, "match": match, "address": address})
+        return render_template(
+            "intake_queue.html",
+            cards=cards,
+            unreviewed=jobs.unreviewed_count(db),
+        )
+
+    @app.route("/admin/intake/<int:activity_id>/job", methods=["POST"])
+    @app_module.admin_required
+    def intake_make_job(activity_id: int):
+        job_id, notice = jobs.open_job_from_activity(
+            _db(),
+            activity_id,
+            force_new=request.form.get("force_new") == "1",
+        )
+        if job_id is None:
+            flash(notice, "error")
+            return redirect(url_for("intake_queue"))
+        flash(notice, "ok")
+        return redirect(url_for("job_detail", job_id=job_id))
+
+    @app.route("/admin/intake/<int:activity_id>/link", methods=["POST"])
+    @app_module.admin_required
+    def intake_link_job(activity_id: int):
+        job_id, notice = jobs.link_activity_to_matching_job(_db(), activity_id)
+        if job_id is None:
+            flash(notice, "error")
+            return redirect(url_for("intake_queue"))
+        flash(notice, "ok")
+        return redirect(url_for("job_detail", job_id=job_id))
+
+    @app.route("/admin/schedule")
+    @app_module.admin_required
+    def schedule_page():
+        raw = (request.args.get("start") or "").strip()
+        anchor = None
+        if raw:
+            try:
+                anchor = jobs.datetime.strptime(raw, "%Y-%m-%d").date()
+            except ValueError:
+                anchor = None
+        start, end, days = jobs.schedule_days(_db(), anchor)
+        previous = (jobs.datetime.strptime(start, "%Y-%m-%d").date() - jobs.timedelta(days=7)).isoformat()
+        nxt = (jobs.datetime.strptime(end, "%Y-%m-%d").date() + jobs.timedelta(days=1)).isoformat()
+        return render_template(
+            "schedule.html",
+            days=days,
+            week_start=start,
+            week_end=end,
+            previous=previous,
+            nxt=nxt,
+        )
+
+    @app.route("/admin/crew", methods=["GET"])
+    @app_module.admin_required
+    def crew_page():
+        return render_template("crew.html", people=jobs.crew_directory(_db()))
+
+    @app.route("/admin/crew/<int:member_id>", methods=["POST"])
+    @app_module.admin_required
+    def crew_update(member_id: int):
+        error = jobs.update_crew_member(
+            _db(),
+            member_id,
+            request.form.get("name") or "",
+            request.form.get("phone") or "",
+        )
+        if error:
+            flash(error, "error")
+        else:
+            flash("Crew member saved.", "ok")
+        return redirect(url_for("crew_page"))
+
+    @app.route("/admin/jobs/<int:job_id>/assignments", methods=["POST"])
+    @app_module.admin_required
+    def job_assign(job_id: int):
+        db = _db()
+        if jobs.get_job(db, job_id) is None:
+            abort(404)
+        member_id = _int_arg(request.form.get("crew_member_id"))
+        if member_id is None:
+            flash("Choose a crew member.", "error")
+            return redirect(url_for("job_detail", job_id=job_id))
+        try:
+            owed = jobs.parse_amount(request.form.get("pay_owed"))
+        except ValueError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("job_detail", job_id=job_id))
+        try:
+            paid = jobs.parse_amount(request.form.get("pay_paid"))
+        except ValueError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("job_detail", job_id=job_id))
+        error = jobs.assign_crew(db, job_id, member_id, pay_owed=owed, pay_paid=paid)
+        if error:
+            flash(error, "error")
+        else:
+            flash("Crew pay saved for this job.", "ok")
+        return redirect(url_for("job_detail", job_id=job_id))
+
+    @app.route("/admin/assignments/<int:assignment_id>", methods=["POST"])
+    @app_module.admin_required
+    def assignment_update(assignment_id: int):
+        db = _db()
+        if request.form.get("action") == "delete":
+            job_id = jobs.delete_assignment(db, assignment_id)
+            if job_id is None:
+                abort(404)
+            flash("Removed from this job.", "ok")
+            return redirect(url_for("job_detail", job_id=job_id))
+        try:
+            owed = jobs.parse_amount(request.form.get("pay_owed"))
+            paid = jobs.parse_amount(request.form.get("pay_paid"))
+        except ValueError as exc:
+            flash(str(exc), "error")
+            return redirect(request.referrer or url_for("crew_page"))
+        if not jobs.update_assignment(db, assignment_id, owed, paid):
+            abort(404)
+        flash("Pay saved.", "ok")
+        nxt = request.form.get("next")
+        return redirect(_safe_next(nxt, url_for("crew_page")))
+
+    @app.route("/admin/assistant", methods=["GET", "POST"])
+    @app_module.admin_required
+    def assistant_page():
+        import assistant
+
+        reply = None
+        question = ""
+        if request.method == "POST":
+            question = (request.form.get("question") or "").strip()
+            if not assistant.configured():
+                flash("AI isn't configured yet. The rest of the app still works.", "error")
+            elif not question:
+                flash("Ask a question first.", "error")
+            else:
+                try:
+                    reply = assistant.answer(_db(), question[:1000])
+                except Exception:
+                    app.logger.exception("Assistant request failed.")
+                    flash("The assistant couldn't answer just now. Nothing was changed.", "error")
+        return render_template(
+            "assistant.html",
+            configured=bool(assistant.configured()),
+            provider=assistant.provider_label(),
+            question=question,
+            reply=reply,
+        )
+
+    @app.route("/admin/backup.json")
+    @app_module.admin_required
+    def backup_json():
+        payload = jobs.backup_payload(_db())
+        return app_module.Response(
+            app_module.json.dumps(payload, indent=2),
+            mimetype="application/json",
+            headers={"Content-Disposition": "attachment; filename=steady-drywall-backup.json"},
+        )
 
     @app.route("/invoice/<int:invoice_id>/job", methods=["POST"])
     @app_module.admin_required
